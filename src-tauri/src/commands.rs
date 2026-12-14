@@ -3,7 +3,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use crate::state::{AppState, PreInitStatus};
+use crate::state::{AppState, PreInitStatus, SelectedFrame};
 use crate::events;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -32,6 +32,9 @@ static IS_INITIALIZING: AtomicBool = AtomicBool::new(false);
 // Global state to track if recording has actually started (vs just initiated)
 static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "macos")]
+pub fn local_recording() -> bool { IS_RECORDING.load(Ordering::SeqCst) || RECORDING_ACTIVE.load(Ordering::SeqCst) }
+
 /// Setup global shortcut during app initialization
 pub fn setup_global_shortcut(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // Register Cmd+Shift+R (macOS) or Ctrl+Shift+R (Windows)
@@ -50,6 +53,9 @@ pub fn setup_global_shortcut(app: &AppHandle) -> Result<(), Box<dyn std::error::
     app.global_shortcut().on_shortcut(shortcut, move |app, _shortcut, event| {
         debug!("Hotkey event: state={:?}", event.state);
         
+        #[cfg(target_os = "macos")]
+        if crate::remote::active() { return; }
+
         match event.state {
             ShortcutState::Pressed => {
                 // Key pressed - start recording
@@ -577,9 +583,11 @@ async fn reinitialize_capturer_if_needed(state: State<'_, AppState>) -> Result<(
 pub async fn authorize_capture() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
-        // TODO: Implement macOS screen capture authorization
-        // This would use ScreenCaptureKit to request permissions
-        Ok("Authorization requested. Please grant permission in System Preferences.".to_string())
+        if screen_capture::request_screen_access() {
+            Ok("Screen recording is authorized.".into())
+        } else {
+            Err("Allow Pulse Desktop in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen it.".into())
+        }
     }
     
     #[cfg(not(target_os = "macos"))]
@@ -735,30 +743,57 @@ pub async fn open_file(path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn display_frame(window: &tauri::WebviewWindow, region: screen_capture::CaptureRegion) -> Result<SelectedFrame, String> {
+    let (send, receive) = std::sync::mpsc::channel();
+    let overlay = window.clone();
+    window.run_on_main_thread(move || {
+        let frame = overlay.ns_window().ok().and_then(|pointer| {
+            // The overlay owns this NSWindow throughout the synchronous conversion.
+            unsafe { screen_capture::frame_on_display(pointer, region) }
+        });
+        let _ = send.send(frame);
+    }).map_err(|e| e.to_string())?;
+    let (display_id, region) = receive.recv().ok().flatten()
+        .ok_or("Choose a frame that fits on one display.")?;
+    Ok(SelectedFrame { display_id, x: region.x, y: region.y, width: region.width, height: region.height })
+}
+
 /// Set capture region for recording
 #[tauri::command]
 pub async fn set_capture_region(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     x: u32,
     y: u32,
     width: u32,
     height: u32,
 ) -> Result<(), String> {
+    if IS_RECORDING.load(Ordering::SeqCst) { return Err("Stop recording before reframing.".into()); }
+    #[cfg(target_os = "macos")]
+    let frame = display_frame(&window, screen_capture::CaptureRegion { x, y, width, height })?;
+    #[cfg(not(target_os = "macos"))]
+    let frame = SelectedFrame { display_id: 0, x, y, width, height };
     {
         let mut region = state.capture_region.lock().unwrap();
-        *region = Some((x, y, width, height));
+        *region = Some(frame);
         info!("📏 Capture region set: {}x{} at ({}, {})", width, height, x, y);
     }
     
     // Re-initialize capturer with new region
-    reinitialize_capturer_if_needed(state).await?;
+    if let Err(error) = reinitialize_capturer_if_needed(state).await {
+        // Frame selection and permission to record it are separate user actions.
+        let _ = events::emit_error(&app, "capture-unavailable", &error);
+    }
     
     Ok(())
 }
 
 /// Clear capture region (return to full screen)
 #[tauri::command]
-pub async fn clear_capture_region(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn clear_capture_region(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if IS_RECORDING.load(Ordering::SeqCst) { return Err("Stop recording before reframing.".into()); }
     {
         let mut region = state.capture_region.lock().unwrap();
         *region = None;
@@ -766,7 +801,10 @@ pub async fn clear_capture_region(state: State<'_, AppState>) -> Result<(), Stri
     }
     
     // Re-initialize capturer for full screen
-    reinitialize_capturer_if_needed(state).await?;
+    if let Err(error) = reinitialize_capturer_if_needed(state).await {
+        // Frame selection and permission to record it are separate user actions.
+        let _ = events::emit_error(&app, "capture-unavailable", &error);
+    }
     
     Ok(())
 }
@@ -774,10 +812,24 @@ pub async fn clear_capture_region(state: State<'_, AppState>) -> Result<(), Stri
 /// Get current capture region
 #[tauri::command]
 pub async fn get_capture_region(
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Option<(u32, u32, u32, u32)>, String> {
-    let region = state.capture_region.lock().unwrap();
-    Ok(*region)
+    let Some(frame) = *state.capture_region.lock().map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "macos")]
+    if window.label() == "region_selector" {
+        let origin = display_frame(&window, screen_capture::CaptureRegion {
+            x: 0, y: 0, width: 1, height: 1,
+        })?;
+        // The menu bar can inset the borderless window below the top of the display.
+        if frame.display_id != origin.display_id || frame.x < origin.x || frame.y < origin.y {
+            return Ok(None);
+        }
+        return Ok(Some((frame.x - origin.x, frame.y - origin.y, frame.width, frame.height)));
+    }
+    Ok(Some((frame.x, frame.y, frame.width, frame.height)))
 }
 
 /// Open region selector window covering entire screen
@@ -791,18 +843,22 @@ pub async fn open_region_selector(
     
     debug!("📏 Opening region selector overlay");
     
-    // Create full-screen overlay window using the main app with a special query parameter
-    let url = format!("{}?mode=region-selector&aspectRatio={}&scaleToPreset={}", 
-                     "http://localhost:1420", aspect_ratio, scale_to_preset);
-    
-    let _window = WebviewWindowBuilder::new(
-        &app,
-        "region_selector",
-        WebviewUrl::External(url.parse().unwrap())
-    )
+    if !matches!(aspect_ratio.as_str(), "none" | "16:9" | "9:16") {
+        return Err("Unsupported aspect ratio".into());
+    }
+    let url = format!("index.html?mode=region-selector&aspectRatio={}&scaleToPreset={}", aspect_ratio, scale_to_preset);
+    if let Some(existing) = app.get_webview_window("region_selector") {
+        return existing.set_focus().map_err(|e| e.to_string());
+    }
+    let main = app.get_webview_window("main").ok_or("Main window is unavailable")?;
+    let monitor = main.current_monitor().map_err(|e| e.to_string())?.ok_or("Display unavailable")?;
+    let builder = WebviewWindowBuilder::new(&app, "region_selector", WebviewUrl::App(url.into()));
+    #[cfg(target_os = "macos")]
+    let builder = builder.transparent(true);
+    let window = builder
     .title("Select Capture Region")
     .resizable(false)
-    .maximized(true)
+    .visible(false)
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
@@ -810,8 +866,10 @@ pub async fn open_region_selector(
     .focused(true)
     .build()
     .map_err(|e| format!("Failed to create region selector window: {}", e))?;
-    
-    Ok(())
+    window.set_position(*monitor.position()).map_err(|e| e.to_string())?;
+    window.set_size(*monitor.size()).map_err(|e| e.to_string())?;
+    window.show().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())
 }
 
 /// Close the region selector window
@@ -1156,6 +1214,7 @@ pub async fn set_current_project(project_name: String, app: AppHandle, state: St
             Err(e) => {
                 let bg_elapsed = bg_start.elapsed();
                 warn!("⚠️  Failed to pre-initialize capturer in background after {:.1}ms: {}", bg_elapsed.as_millis() as f32, e);
+                let _ = events::emit_error(&app_clone, "capture-unavailable", &e);
                 
                 // Update status back to not initialized on error
                 if let Some(app_state) = app_clone.try_state::<AppState>() {

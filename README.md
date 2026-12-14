@@ -1,85 +1,45 @@
 # Pulse Desktop
 
-Check out [pulse](https://github.com/mieweb/pulse) to get pulse and this repo together.
+Pulse Desktop captures a Mac display or a selected region as H.264 MP4. Choose a project, hold
+`Cmd+Shift+R` to record, and release to save the clip in `~/Movies/PushToHold/<project>`.
+The iPhone remote proof of concept works with the companion build of [Pulse Cam](https://github.com/mieweb/pulse).
+The Windows capture backend is still a stub.
 
-**Minimal push-to-hold screen recorder for macOS and Windows**
+## Build and run on Mac
 
-Push-to-hold screen capture with the simplicity of a walkie-talkie. Press `Cmd+Shift+R` (macOS) or `Ctrl+Shift+R` (Windows), hold to record, release to save. Videos are automatically saved to your Movies folder.
-
-> **🚧 Architecture Update**: Migrating from FFmpeg-based transcoding to native OS APIs (ScreenCaptureKit + Desktop Duplication) for better performance and Retina support. See [MIGRATION_NOTES.md](MIGRATION_NOTES.md) for details.
-
-## Features
-
-- ✅ **Push-to-hold recording** - Press and hold to record, release to save
-- ✅ **Global hotkey** - Works from any application (`Cmd+Shift+R` / `Ctrl+Shift+R`)
-- ✅ **Full screen capture** - Records entire display at 30 FPS
-- 🚧 **MP4 video output** - Migrating to native H.264 encoding (hardware accelerated)
-- ✅ **Sequential file naming** - `recording-1.mp4`, `recording-2.mp4`, etc.
-- ✅ **Automatic folder creation** - Saves to `~/Movies/PushToHold` (macOS) or `~/Videos/PushToHold` (Windows)
-- ⏳ Microphone audio toggle (coming soon)
-- ⏳ Region selection with aspect ratio presets (coming soon)
-
-## System Requirements
-
-### macOS
-- macOS 11.0 or later
-- Screen Recording permission (prompted on first use)
-- **FFmpeg** (temporary, until native implementation complete)
-  ```bash
-  brew install ffmpeg
-  ```
-
-### Windows
-- Windows 10 or later
-- **FFmpeg** (temporary, until native implementation complete)
-  - Download from [ffmpeg.org](https://ffmpeg.org/download.html)
-  - Add to PATH
-
-## Quick Start
-
-### Prerequisites
-- **Deno** - JavaScript/TypeScript runtime ([install](https://deno.com/))
-- **Rust** - For Tauri backend ([install](https://www.rust-lang.org/tools/install))
-- **Xcode Command Line Tools** (macOS only)
-  ```bash
-  xcode-select --install
-  ```
-
-### Running the App
+Install Xcode Command Line Tools, Node 24 with npm, Deno 2, and stable Rust. The production build
+uses the Xcode macOS SDK and the native ScreenCaptureKit and AVFoundation frameworks. From the
+workspace root run
 
 ```bash
-# Clone and navigate to the project
-cd pulse-desktop
-
-# Run in development mode
-deno task tauri dev
+npm ci
+npm run tauri -- build --bundles app
+open target/release/bundle/macos/pulse-desktop.app
 ```
 
-This will:
-1. Start the Vite dev server (React frontend)
-2. Compile and run the Rust/Tauri backend
-3. Open the desktop application window
+The built app targets macOS 12.3 or later. The root `Cargo.lock` pins the native Tauri packages to
+versions compatible with the JavaScript lockfile. Keep both lockfiles when building a fresh checkout
+or rebuilding locally. For a development window use `npm run tauri -- dev`. For native unit and
+documentation tests run `cargo test --workspace --locked` from the same directory.
 
-### Other Commands
+To exercise native capture on a logged-in Mac with an awake display, run
+`crates/screen-capture/tests/macos-region.sh` from a terminal with screen recording permission.
+This check uses Xcode, Python 3, FFmpeg and ffprobe. It records a generated color pattern, decodes
+the resulting MP4, and checks the off-center crop, frame proportions and duration of a static take.
 
-```bash
-# Build for production
-deno task tauri build
+## Capture from an iPhone
 
-# Run frontend only (UI development)
-deno task dev
-
-# Run tests
-deno task test
-```
-
-## Using Pulse Desktop
-
-1. **Launch the app** - Run `deno task tauri dev`
-2. **Create/select a project** - Choose a project name for organizing your recordings
-3. **Record** - Press and hold `Cmd+Shift+R` (macOS) or `Ctrl+Shift+R` (Windows)
-4. **Release to save** - Your recording is automatically saved
-5. **Manage clips** - View your timeline, drag to reorder clips, edit labels, or delete
+1. Open a desktop project. Move the main window onto the display you want to record, then choose
+   **Choose 9:16 frame**. Drag to frame the content. The packaged app opens the selector from its
+   bundled files and converts the rectangle from display points into Retina pixels.
+2. Use **Check screen recording access** to request permission. If macOS directs you to System
+   Settings, enable Pulse Desktop under **Privacy & Security → Screen & System Audio Recording**
+   (called **Screen Recording** on earlier releases), then quit and reopen the app.
+3. Select the physical Wi-Fi or Ethernet interface, show its pairing code, and scan the QR on the
+   iPhone. Approve the phone on the Mac. Keep both devices on the same directly connected subnet.
+4. Hold the phone's shutter to record, then release to finish a take. The Mac requests microphone
+   access when a take uses its microphone. For a silent desktop take, turn the microphone off.
+   Reposition the frame between takes. The recorder excludes its own app windows.
 
 ### Timeline Features
 - **Drag-drop reordering** - Click and hold any clip, drag to new position (blue pulsing line shows where it will drop)
@@ -92,10 +52,3 @@ deno task test
 ### Recommended IDE Setup
 
 - [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
-
-## Running for developers
-
-```
-npm install
-npm run tauri dev
-```

@@ -16,6 +16,7 @@
 //! ```no_run
 //! use screen_capture::{Recorder, RecordingConfig};
 //! 
+//! # fn example() -> Result<(), String> {
 //! let config = RecordingConfig {
 //!     output_path: "recording.mp4".into(),
 //!     fps: 30,
@@ -27,6 +28,8 @@
 //! recorder.start()?;
 //! // ... record for some time ...
 //! recorder.stop()?;
+//! # Ok(())
+//! # }
 //! ```
 
 use std::path::PathBuf;
@@ -84,7 +87,8 @@ impl Default for RecordingConfig {
     }
 }
 
-/// Screen region to capture
+/// Screen region in display-local logical points, measured from the upper-left.
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct CaptureRegion {
     pub x: u32,
@@ -134,6 +138,21 @@ pub fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
     {
         Err("Audio device enumeration not supported on this platform".to_string())
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_screen_access() -> bool {
+    extern "C" { fn CGRequestScreenCaptureAccess() -> bool; }
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+/// Convert WebView coordinates to the selected screen's coordinate system.
+/// The caller must pass a valid NSWindow on the AppKit main thread.
+#[cfg(target_os = "macos")]
+pub unsafe fn frame_on_display(window: *mut std::ffi::c_void, mut frame: CaptureRegion) -> Option<(u32, CaptureRegion)> {
+    extern "C" { fn sc_frame_on_display(window: *mut std::ffi::c_void, frame: *mut CaptureRegion) -> u32; }
+    let display_id = sc_frame_on_display(window, &mut frame);
+    (display_id != 0).then_some((display_id, frame))
 }
 
 /// Cross-platform screen recorder

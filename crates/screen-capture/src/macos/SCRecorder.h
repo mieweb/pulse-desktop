@@ -9,6 +9,10 @@
 #define SCRecorder_h
 
 #include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+typedef struct { uint32_t x, y, width, height; } SCCaptureRegion;
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,13 +35,15 @@ typedef void (*SCRecorderCallback)(int32_t event, void* user_data);
 // audio_device_id: optional device unique ID (NULL for auto-select)
 SCRecorder* sc_recorder_create(
     const char* output_path,
-    uint32_t width,
-    uint32_t height,
+    const SCCaptureRegion* region,
     uint32_t fps,
     uint32_t quality,
     uint32_t display_id,
     bool capture_audio,
-    const char* audio_device_id
+    const char* audio_device_id,
+    bool capture_cursor,
+    char* error,
+    size_t error_size
 );
 
 // Start recording

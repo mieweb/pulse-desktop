@@ -30,7 +30,8 @@ body, html {
 .container {
   margin: 0;
   padding: 1rem;
-  min-height: 100vh;
+  height: 100vh;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   align-items: center;

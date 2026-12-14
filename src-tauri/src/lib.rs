@@ -1,4 +1,6 @@
 mod commands;
+#[cfg(target_os = "macos")]
+mod remote;
 mod events;
 mod state;
 mod capture;
@@ -19,6 +21,18 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            remote::remote_networks,
+            #[cfg(target_os = "macos")]
+            remote::remote_open,
+            #[cfg(target_os = "macos")]
+            remote::remote_status,
+            #[cfg(target_os = "macos")]
+            remote::remote_approve,
+            #[cfg(target_os = "macos")]
+            remote::remote_close,
+            #[cfg(target_os = "macos")]
+            remote::remote_stop_take,
             commands::set_output_folder,
             commands::set_mic_enabled,
             commands::get_audio_devices,
@@ -127,6 +141,12 @@ pub fn run() {
             
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::RunEvent::Exit) {
+                tauri::async_runtime::block_on(remote::remote_close());
+            }
+        });
 }

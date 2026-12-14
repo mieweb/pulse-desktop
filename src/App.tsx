@@ -3,6 +3,7 @@ import { useRecording } from './hooks/useRecording';
 import { useSettings } from './hooks/useSettings';
 
 import { SettingsPanel } from './components/SettingsPanel';
+import { PhoneRemote } from './components/PhoneRemote';
 import { RegionOverlay } from './components/RegionOverlay';
 import { ProjectPanel } from './components/ProjectPanel';
 import { ProjectNameModal } from './components/ProjectNameModal';
@@ -108,6 +109,7 @@ function App() {
       // Set body class for region selector styling
       document.body.classList.add('region-selector-mode');
       document.body.style.background = 'transparent';
+      document.documentElement.style.background = 'transparent';
       document.body.style.margin = '0';
       document.body.style.padding = '0';
       document.body.style.overflow = 'hidden';
@@ -170,8 +172,7 @@ function App() {
     if (isRegionSelectorMode) {
       // Close the region selector window and clear region
       try {
-        console.log('Clearing region and closing window...');
-        await invoke('clear_capture_region');
+        // Cancel closes the picker and preserves the previously selected frame.
         await invoke('close_region_selector');
         console.log('Cancel window close command sent');
       } catch (error) {
@@ -240,6 +241,8 @@ function App() {
         <h1>🎬 Pulse Desktop</h1>
         <StatusIndicator />
       </header>
+
+      {navigator.platform.toLowerCase().includes('mac') && <PhoneRemote />}
 
       <div className="main-controls">
         <ProjectPanel 

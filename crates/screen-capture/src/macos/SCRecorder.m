@@ -5,6 +5,7 @@
 //  Captures screen using ScreenCaptureKit and writes to MP4 using AVAssetWriter
 //
 
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -51,6 +52,8 @@ API_AVAILABLE(macos(12.3))
 @property (nonatomic, assign) CMTime firstAudioTime;
 @property (nonatomic, assign) BOOL hasFirstFrame;
 @property (nonatomic, assign) BOOL hasFirstAudio;
+@property (nonatomic, assign) CMSampleBufferRef lastVideoFrame;
+@property (nonatomic, strong) dispatch_queue_t sampleQueue;
 @property (nonatomic, assign) BOOL isRecording;
 @property (nonatomic, assign) BOOL captureAudio;
 @property (nonatomic, assign) uint32_t fps;
@@ -58,9 +61,9 @@ API_AVAILABLE(macos(12.3))
 @property (nonatomic, assign) uint32_t height;
 @property (nonatomic, assign) NSTimeInterval finalDuration;
 
-- (instancetype)initWithConfig:(const char*)path
-                         width:(uint32_t)w
-                        height:(uint32_t)h
+- (BOOL)configurePath:(const char*)path
+                        region:(const SCCaptureRegion*)region
+                        cursor:(BOOL)cursor
                            fps:(uint32_t)f
                        quality:(uint32_t)q
                      displayID:(uint32_t)displayID
@@ -74,21 +77,40 @@ API_AVAILABLE(macos(12.3))
 
 @implementation SCRecorderImpl
 
-- (instancetype)initWithConfig:(const char*)path
-                         width:(uint32_t)w
-                        height:(uint32_t)h
+- (BOOL)configurePath:(const char*)path
+                        region:(const SCCaptureRegion*)region
+                        cursor:(BOOL)cursor
                            fps:(uint32_t)f
                        quality:(uint32_t)q
                      displayID:(uint32_t)displayID
                   captureAudio:(BOOL)captureAudio
                 audioDeviceID:(const char*)audioDeviceID {
-    self = [super init];
-    if (self) {
+    {
+        if (!CGPreflightScreenCaptureAccess()) {
+            _lastError = @"Allow Pulse Desktop in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen it.";
+            return NO;
+        }
         _outputPath = [NSString stringWithUTF8String:path];
+        // The crop uses display points; the encoder needs even pixel dimensions.
+        CGDirectDisplayID selectedID = displayID ?: CGMainDisplayID();
+        CGRect localBounds = (CGRect){CGPointZero, CGDisplayBounds(selectedID).size};
+        CGRect source = region ? CGRectMake(region->x, region->y, region->width, region->height) : localBounds;
+        if (CGRectIsEmpty(source) || !CGRectContainsRect(localBounds, source)) {
+            _lastError = @"The selected display or frame changed. Choose the frame again.";
+            return NO;
+        }
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(selectedID);
+        CGFloat scale = mode && CGDisplayModeGetWidth(mode) ?
+            (CGFloat)CGDisplayModeGetPixelWidth(mode) / CGDisplayModeGetWidth(mode) : 1;
+        if (mode) CGDisplayModeRelease(mode);
+        scale = MIN(scale, 1920.0 / MAX(source.size.width, source.size.height));
+        uint32_t w = MAX(2, 2 * (uint32_t)lround(source.size.width * scale / 2));
+        uint32_t h = MAX(2, 2 * (uint32_t)lround(source.size.height * scale / 2));
         _width = w;
         _height = h;
         _fps = f;
         _captureAudio = captureAudio;
+        _sampleQueue = dispatch_queue_create("com.pulse.mediaSamples", DISPATCH_QUEUE_SERIAL);
         _audioDeviceID = audioDeviceID ? [NSString stringWithUTF8String:audioDeviceID] : nil;
         _isRecording = NO;
         _hasFirstFrame = NO;
@@ -106,7 +128,7 @@ API_AVAILABLE(macos(12.3))
                                                      error:&error];
         if (error) {
             _lastError = [NSString stringWithFormat:@"Failed to create asset writer: %@", error.localizedDescription];
-            return nil;
+            return NO;
         }
         
         // Configure video settings for H.264
@@ -129,7 +151,7 @@ API_AVAILABLE(macos(12.3))
             [_assetWriter addInput:_videoInput];
         } else {
             _lastError = @"Cannot add video input to asset writer";
-            return nil;
+            return NO;
         }
         
         // Add audio input if requested
@@ -149,7 +171,7 @@ API_AVAILABLE(macos(12.3))
                 [_assetWriter addInput:_audioInput];
             } else {
                 _lastError = @"Cannot add audio input to asset writer";
-                return nil;
+                return NO;
             }
         }
         
@@ -161,22 +183,27 @@ API_AVAILABLE(macos(12.3))
         
         [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
             if (error) {
-                _lastError = [NSString stringWithFormat:@"Failed to get shareable content: %@", error.localizedDescription];
+                _lastError = [NSString stringWithFormat:@"Could not access the display: %@. In System Settings > Privacy & Security > Screen & System Audio Recording, allow Pulse Desktop and reopen it.", error.localizedDescription];
                 dispatch_semaphore_signal(semaphore);
                 return;
             }
             
-            // Get primary display
-            SCDisplay *display = content.displays.firstObject;
+            SCDisplay *display = nil;
+            for (SCDisplay *candidate in content.displays) {
+                if (candidate.displayID == selectedID) { display = candidate; break; }
+            }
             if (!display) {
-                _lastError = @"No displays found";
+                _lastError = @"Wake or reconnect the selected display, then choose the frame again.";
                 dispatch_semaphore_signal(semaphore);
                 return;
             }
             
             // Create content filter for the display
-            _filter = [[SCContentFilter alloc] initWithDisplay:display
-                                               excludingWindows:@[]];
+            NSMutableArray *ownApps = [NSMutableArray array];
+            for (SCRunningApplication *app in content.applications) {
+                if (app.processID == NSProcessInfo.processInfo.processIdentifier) [ownApps addObject:app];
+            }
+            _filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:ownApps exceptingWindows:@[]];
             
             // Configure stream
             _streamConfig = [[SCStreamConfiguration alloc] init];
@@ -185,7 +212,8 @@ API_AVAILABLE(macos(12.3))
             _streamConfig.minimumFrameInterval = CMTimeMake(1, _fps);
             _streamConfig.queueDepth = 5;
             _streamConfig.pixelFormat = kCVPixelFormatType_32BGRA;
-            _streamConfig.showsCursor = YES;
+            _streamConfig.showsCursor = cursor;
+            _streamConfig.sourceRect = source;
             
             // Create stream (but don't start it yet)
             _stream = [[SCStream alloc] initWithFilter:_filter
@@ -195,7 +223,7 @@ API_AVAILABLE(macos(12.3))
             NSError *streamError = nil;
             [_stream addStreamOutput:self
                                 type:SCStreamOutputTypeScreen
-                  sampleHandlerQueue:dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0)
+                  sampleHandlerQueue:_sampleQueue
                                error:&streamError];
             
             if (streamError) {
@@ -211,16 +239,11 @@ API_AVAILABLE(macos(12.3))
         dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
         
         if (!initSuccess) {
-            return nil;
+            return NO;
         }
         
-        // Pre-initialize audio capture if requested (this is also slow ~700ms)
-        if (captureAudio) {
-            LOG_INFO(@"🎤 Pre-initializing audio capture...");
-            [self setupAudioCapture];
-        }
     }
-    return self;
+    return YES;
 }
 
 - (int32_t)start {
@@ -238,6 +261,13 @@ API_AVAILABLE(macos(12.3))
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     __block int32_t result = 0;
     
+    if (_captureAudio) {
+        [self setupAudioCapture];
+        if (_audioSession.inputs.count == 0 || _audioSession.outputs.count == 0) {
+            _lastError = @"Microphone unavailable. Check microphone access in System Settings or turn off the Mac microphone.";
+            return -1;
+        }
+    }
     // Start asset writer
     if (![_assetWriter startWriting]) {
         _lastError = [NSString stringWithFormat:@"Failed to start writing: %@", _assetWriter.error];
@@ -253,18 +283,17 @@ API_AVAILABLE(macos(12.3))
     
     // CRITICAL: Set recording flag BEFORE starting capture so audio frames aren't dropped
     _isRecording = YES;
-    _startTime = [NSDate timeIntervalSinceReferenceDate];
+    _startTime = NSProcessInfo.processInfo.systemUptime;
     
-    // Audio session is already running from pre-init, no need to start it again
-    if (_audioSession) {
-        LOG_DEBUG(@"🎤 Audio capture ready (already running)");
-    }
+    if (_audioSession.inputs.count > 0) [_audioSession startRunning];
     
     // Start capture (should be instant since stream and audio are already initialized)
     [_stream startCaptureWithCompletionHandler:^(NSError *error) {
         if (error) {
             weakSelf.lastError = [NSString stringWithFormat:@"Failed to start capture: %@", error.localizedDescription];
-            weakSelf.isRecording = NO; // Reset flag on error
+            weakSelf.isRecording = NO;
+            [weakSelf.audioSession stopRunning];
+            [weakSelf.assetWriter cancelWriting];
             result = -1;
         } else {
             result = 0;
@@ -287,33 +316,50 @@ API_AVAILABLE(macos(12.3))
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     __block int32_t result = 0;
     
+    NSTimeInterval heldDuration = NSProcessInfo.processInfo.systemUptime - _startTime;
     [_stream stopCaptureWithCompletionHandler:^(NSError *error) {
         if (error) {
             weakSelf.lastError = [NSString stringWithFormat:@"Failed to stop capture: %@", error.localizedDescription];
             result = -1;
         }
         
-        // Finish writing
-        [weakSelf.videoInput markAsFinished];
-        if (weakSelf.audioInput) {
-            [weakSelf.audioInput markAsFinished];
-        }
-        if (weakSelf.audioSession) {
-            [weakSelf.audioSession stopRunning];
-        }
-        [weakSelf.assetWriter finishWritingWithCompletionHandler:^{
-            if (weakSelf.assetWriter.status == AVAssetWriterStatusFailed) {
-                weakSelf.lastError = [NSString stringWithFormat:@"Asset writer failed: %@", weakSelf.assetWriter.error];
-                result = -1;
-            } else {
-                // Use wall clock time for duration - timeline system will handle duration management
-                NSTimeInterval currentTime = [NSDate timeIntervalSinceReferenceDate];
-                weakSelf.finalDuration = currentTime - weakSelf.startTime;
-                LOG_INFO(@"📊 Recording duration: %.3fs (wall clock time)", weakSelf.finalDuration);
-            }
+        [weakSelf.audioSession stopRunning];
+        // Finish after the last queued screen and microphone samples. Ending at release
+        // keeps a static screen visible for the duration of the hold.
+        dispatch_async(weakSelf.sampleQueue, ^{
             weakSelf.isRecording = NO;
-            dispatch_semaphore_signal(semaphore);
-        }];
+            if (!weakSelf.lastVideoFrame || weakSelf.assetWriter.status != AVAssetWriterStatusWriting) {
+                weakSelf.lastError = weakSelf.assetWriter.error.localizedDescription ?: @"The take ended before its first screen frame.";
+                if (weakSelf.assetWriter.status == AVAssetWriterStatusWriting) [weakSelf.assetWriter cancelWriting];
+                result = -1;
+                dispatch_semaphore_signal(semaphore);
+                return;
+            }
+            CMTime end = CMTimeMakeWithSeconds(heldDuration, 60000);
+            CMTime last = CMSampleBufferGetPresentationTimeStamp(weakSelf.lastVideoFrame);
+            CMTime frame = CMTimeMake(1, weakSelf.fps);
+            CMTime tail = CMTimeSubtract(end, frame);
+            if (CMTimeCompare(tail, last) > 0 && weakSelf.videoInput.readyForMoreMediaData) {
+                CMSampleTimingInfo timing = { frame, tail, kCMTimeInvalid };
+                CMSampleBufferRef repeat = NULL;
+                if (CMSampleBufferCreateCopyWithNewTiming(kCFAllocatorDefault, weakSelf.lastVideoFrame, 1, &timing, &repeat) == noErr) {
+                    [weakSelf.videoInput appendSampleBuffer:repeat];
+                    CFRelease(repeat);
+                }
+            }
+            [weakSelf.assetWriter endSessionAtSourceTime:end];
+            [weakSelf.videoInput markAsFinished];
+            if (weakSelf.audioInput) [weakSelf.audioInput markAsFinished];
+            [weakSelf.assetWriter finishWritingWithCompletionHandler:^{
+                if (weakSelf.assetWriter.status != AVAssetWriterStatusCompleted) {
+                    weakSelf.lastError = weakSelf.assetWriter.error.localizedDescription ?: @"Could not finish the recording.";
+                    result = -1;
+                } else {
+                    weakSelf.finalDuration = heldDuration;
+                }
+                dispatch_semaphore_signal(semaphore);
+            }];
+        });
     }];
     
     dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
@@ -322,7 +368,7 @@ API_AVAILABLE(macos(12.3))
 
 - (double)duration {
     if (_isRecording) {
-        return [NSDate timeIntervalSinceReferenceDate] - _startTime;
+        return NSProcessInfo.processInfo.systemUptime - _startTime;
     } else if (_finalDuration > 0) {
         return _finalDuration;
     }
@@ -378,8 +424,7 @@ API_AVAILABLE(macos(12.3))
     
     // Setup audio output
     AVCaptureAudioDataOutput *audioOutput = [[AVCaptureAudioDataOutput alloc] init];
-    dispatch_queue_t audioQueue = dispatch_queue_create("com.pulse.audioQueue", DISPATCH_QUEUE_SERIAL);
-    [audioOutput setSampleBufferDelegate:self queue:audioQueue];
+    [audioOutput setSampleBufferDelegate:self queue:_sampleQueue];
     
     if ([_audioSession canAddOutput:audioOutput]) {
         [_audioSession addOutput:audioOutput];
@@ -388,10 +433,7 @@ API_AVAILABLE(macos(12.3))
         return;
     }
     
-    // Start the audio session during pre-init (this is the slow part ~150ms)
-    // By starting it now, actual recording start will be instant
-    [_audioSession startRunning];
-    LOG_INFO(@"✅ Audio capture session started and ready");
+    LOG_INFO(@"Microphone configured for the next take");
 }
 
 // AVCaptureAudioDataOutputSampleBufferDelegate method
@@ -451,6 +493,11 @@ API_AVAILABLE(macos(12.3))
 // SCStreamOutput delegate method
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
     if (type == SCStreamOutputTypeScreen && _isRecording) {
+        // Idle and transition notifications can be valid CMSampleBuffers with no image.
+        NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+        NSNumber *status = attachments.firstObject[SCStreamFrameInfoStatus];
+        if (!CMSampleBufferIsValid(sampleBuffer) || !CMSampleBufferGetImageBuffer(sampleBuffer) ||
+            !status || status.integerValue != SCFrameStatusComplete) return;
         if (_videoInput.readyForMoreMediaData) {
             // Get the original presentation timestamp
             CMTime originalTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
@@ -480,14 +527,38 @@ API_AVAILABLE(macos(12.3))
             );
             
             if (status == noErr && adjustedBuffer != NULL) {
-                [_videoInput appendSampleBuffer:adjustedBuffer];
-                CFRelease(adjustedBuffer);
+                if ([_videoInput appendSampleBuffer:adjustedBuffer]) {
+                    if (_lastVideoFrame) CFRelease(_lastVideoFrame);
+                    _lastVideoFrame = adjustedBuffer;
+                } else {
+                    LOG_ERROR(@"Could not append a screen frame: %@", _assetWriter.error);
+                    CFRelease(adjustedBuffer);
+                }
             }
         }
     }
 }
 
+- (void)dealloc {
+    if (_lastVideoFrame) CFRelease(_lastVideoFrame);
+}
+
 @end
+
+// Convert top-left CSS points in the frameless overlay into display-local points.
+uint32_t sc_frame_on_display(void *pointer, SCCaptureRegion *frame) {
+    NSWindow *window = (__bridge NSWindow *)pointer;
+    NSScreen *screen = window.screen;
+    if (!screen || !frame->width || !frame->height) return 0;
+    NSRect content = [window contentRectForFrameRect:window.frame];
+    NSRect selection = NSMakeRect(NSMinX(content) + frame->x,
+                                  NSMaxY(content) - frame->y - frame->height,
+                                  frame->width, frame->height);
+    if (!NSContainsRect(screen.frame, selection)) return 0;
+    frame->x = (uint32_t)lround(NSMinX(selection) - NSMinX(screen.frame));
+    frame->y = (uint32_t)lround(NSMaxY(screen.frame) - NSMaxY(selection));
+    return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+}
 
 // C API implementation
 
@@ -497,28 +568,18 @@ struct SCRecorder {
 
 API_AVAILABLE(macos(12.3))
 SCRecorder* sc_recorder_create(
-    const char* output_path,
-    uint32_t width,
-    uint32_t height,
-    uint32_t fps,
-    uint32_t quality,
-    uint32_t display_id,
-    bool capture_audio,
-    const char* audio_device_id
+    const char* output_path, const SCCaptureRegion* region, uint32_t fps, uint32_t quality,
+    uint32_t display_id, bool capture_audio, const char* audio_device_id, bool capture_cursor,
+    char* error, size_t error_size
 ) {
     @autoreleasepool {
-        SCRecorderImpl *impl = [[SCRecorderImpl alloc] initWithConfig:output_path
-                                                                 width:width
-                                                                height:height
-                                                                   fps:fps
-                                                               quality:quality
-                                                             displayID:display_id
-                                                          captureAudio:capture_audio
-                                                         audioDeviceID:audio_device_id];
-        if (!impl) {
+        SCRecorderImpl *impl = [SCRecorderImpl new];
+        if (![impl configurePath:output_path region:region cursor:capture_cursor fps:fps quality:quality
+                       displayID:display_id captureAudio:capture_audio audioDeviceID:audio_device_id]) {
+            snprintf(error, error_size, "%s", (impl.lastError ?: @"Could not prepare the recorder.").UTF8String);
             return NULL;
         }
-        
+
         SCRecorder *recorder = (SCRecorder*)malloc(sizeof(SCRecorder));
         recorder->impl = (__bridge_retained void*)impl;
         return recorder;
