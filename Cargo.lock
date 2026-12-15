@@ -3139,6 +3139,7 @@ name = "pulse-desktop"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "cc",
  "chrono",
  "env_logger",
  "hyper",

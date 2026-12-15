@@ -6,7 +6,6 @@ import './RegionOverlay.css';
 interface RegionOverlayProps {
   isVisible: boolean;
   aspectRatio: AspectRatio;
-  scaleToPreset: boolean;
   onRegionSelected: (region: CaptureRegion) => void;
   onCancel: () => void;
 }
@@ -22,7 +21,6 @@ interface DragState {
 export function RegionOverlay({
   isVisible,
   aspectRatio,
-  scaleToPreset,
   onRegionSelected,
   onCancel,
 }: RegionOverlayProps) {
@@ -137,43 +135,6 @@ export function RegionOverlay({
     return { left, top, width, height };
   }, [dragState, existing, aspectRatio, constrainToAspectRatio]);
 
-  // Calculate output resolution
-  const getOutputResolution = useCallback(() => {
-    const rect = getSelectionRect();
-    if (!rect) return null;
-
-    if (!scaleToPreset || aspectRatio === 'none') {
-      return { width: Math.round(rect.width), height: Math.round(rect.height) };
-    }
-
-    // Scale to preset resolution
-    const presets = {
-      '16:9': [
-        { width: 1920, height: 1080 },
-        { width: 2560, height: 1440 },
-        { width: 3840, height: 2160 },
-      ],
-      '9:16': [
-        { width: 1080, height: 1920 },
-        { width: 1440, height: 2560 },
-        { width: 2160, height: 3840 },
-      ],
-    };
-
-    const ratioPresets = presets[aspectRatio as keyof typeof presets];
-    if (!ratioPresets) return { width: Math.round(rect.width), height: Math.round(rect.height) };
-
-    // Find closest preset by total pixels
-    const capturePixels = rect.width * rect.height;
-    const closest = ratioPresets.reduce((prev, current) => {
-      const prevDiff = Math.abs(prev.width * prev.height - capturePixels);
-      const currentDiff = Math.abs(current.width * current.height - capturePixels);
-      return currentDiff < prevDiff ? current : prev;
-    });
-
-    return closest;
-  }, [getSelectionRect, scaleToPreset, aspectRatio]);
-
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     if (!overlayRef.current || (e.target as Element).closest('button')) return;
 
@@ -268,7 +229,6 @@ export function RegionOverlay({
   if (!isVisible) return null;
 
   const selectionRect = getSelectionRect();
-  const outputRes = getOutputResolution();
 
   return (
     <div
@@ -317,15 +277,14 @@ export function RegionOverlay({
       {/* Instructions */}
       <div className="overlay-instructions">
         <div className="instruction-panel">
-          <h3>Select Capture Region</h3>
+          <h3>Choose capture area</h3>
           <p>{existing ? 'Drag inside the frame to move it, or draw a new frame.' : 'Drag to select the area to record.'}</p>
           {aspectRatio !== 'none' && (
-            <p className="aspect-info">Constraining to {aspectRatio} aspect ratio</p>
+            <p className="aspect-info">{aspectRatio} frame</p>
           )}
-          {outputRes && (
+          {selectionRect && (
             <p className="resolution-info">
-              Output: {outputRes.width} × {outputRes.height}
-              {scaleToPreset && aspectRatio !== 'none' && ' (scaled)'}
+              {Math.round(selectionRect.width)} × {Math.round(selectionRect.height)} pt
             </p>
           )}
         </div>
@@ -338,7 +297,7 @@ export function RegionOverlay({
           className="cancel-button"
           aria-label="Cancel region selection"
         >
-          ✕ Cancel
+          Cancel
         </button>
         <div className="shortcut-hint">Press Esc to cancel</div>
       </div>

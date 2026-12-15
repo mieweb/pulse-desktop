@@ -1,210 +1,144 @@
-import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useState } from 'react';
-import type { AppSettings, CaptureMode, AspectRatio, AudioDevice } from '../types';
-import { useActivity } from '../hooks/useActivity';
+import { invoke } from '@tauri-apps/api/core';
+import { ChevronDown, Crop, Maximize, Mic, MicOff, Monitor, RectangleHorizontal, RectangleVertical } from 'lucide-react';
+import type { AppSettings, AspectRatio, AudioDevice, RecordingStatus } from '../types';
+import { isMac, type Capture } from '../hooks/useCapture';
+import { Sheet } from './Sheet';
+import { Shutter } from './Shutter';
+import { StatusIndicator } from './StatusIndicator';
 import './SettingsPanel.css';
 
 interface SettingsPanelProps {
   settings: AppSettings;
   onSettingsChange: (settings: Partial<AppSettings>) => void;
-  onCaptureModeChange?: (mode: CaptureMode) => void;
+  capture: Capture;
+  status: RecordingStatus;
+  locked: boolean;
+  hasProject: boolean;
+  onPair: () => void;
+  onError: (message: string) => void;
 }
 
-export function SettingsPanel({
-  settings,
-  onSettingsChange,
-  onCaptureModeChange,
-}: SettingsPanelProps) {
-  const { updateActivity } = useActivity();
-  const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
-  const [loadingDevices, setLoadingDevices] = useState(true);
+const frames = [
+  { ratio: '9:16', label: 'Portrait', Icon: RectangleVertical },
+  { ratio: '16:9', label: 'Landscape', Icon: RectangleHorizontal },
+  { ratio: 'none', label: 'Freeform', Icon: Maximize },
+] as const;
+
+export function SettingsPanel({ settings, onSettingsChange, capture, status, locked, hasProject,
+  onPair, onError }: SettingsPanelProps) {
+  const [sheet, setSheet] = useState<'frame' | 'audio' | null>(null);
+  const [devices, setDevices] = useState<AudioDevice[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const { frame, label, aspect, remoteActive, refresh } = capture;
+  const mic = settings.micEnabled;
 
   useEffect(() => {
-    // Load audio devices on mount
-    invoke<AudioDevice[]>('get_audio_devices')
-      .then((devices) => {
-        setAudioDevices(devices);
-        
-        // If no device is selected, automatically select the preferred one
-        if (!settings.selectedAudioDevice && devices.length > 0) {
-          const preferredDevice = devices.find(d => d.is_builtin) || devices.find(d => d.is_default) || devices[0];
-          if (preferredDevice) {
-            onSettingsChange({ selectedAudioDevice: preferredDevice.id });
-          }
-        }
-      })
-      .catch((err) => {
-        console.error('Failed to load audio devices:', err);
-      })
-      .finally(() => {
-        setLoadingDevices(false);
-      });
-  }, []);
+    if (sheet !== 'audio') return;
+    let mounted = true;
+    void invoke<AudioDevice[]>('get_audio_devices').then(list => {
+      if (mounted) setDevices(list);
+    }).catch(err => { if (mounted) setError(String(err)); });
+    return () => { mounted = false; };
+  }, [sheet]);
 
-  const handleCaptureModeChange = (mode: CaptureMode) => {
-    updateActivity();
-    onSettingsChange({ captureMode: mode });
-    if (onCaptureModeChange) {
-      onCaptureModeChange(mode);
-    }
-  };
+  function open(which: 'frame' | 'audio') {
+    setError('');
+    setNotice('');
+    setSheet(which);
+  }
 
-  const handleAspectChange = (aspect: AspectRatio) => {
-    updateActivity();
-    onSettingsChange({ aspectRatio: aspect });
-  };
+  async function act(action: () => Promise<void>) {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try { await action(); }
+    catch (err) { setError(String(err)); }
+    finally { setBusy(false); }
+  }
 
-  const handleScaleToggle = () => {
-    updateActivity();
-    onSettingsChange({ scaleToPreset: !settings.scaleToPreset });
+  const chooseRegion = (ratio: AspectRatio) => act(async () => {
+    await invoke('open_region_selector', { aspectRatio: ratio, scaleToPreset: false });
+    setSheet(null);
+  });
+  const toggleMic = async () => {
+    await invoke('set_mic_enabled', { enabled: !mic });
+    onSettingsChange({ micEnabled: !mic });
   };
-
-  const handleMicToggle = () => {
-    updateActivity();
-    const newValue = !settings.micEnabled;
-    onSettingsChange({ micEnabled: newValue });
-    invoke('set_mic_enabled', { enabled: newValue });
-  };
-
-  const handleAudioDeviceChange = (deviceId: string) => {
-    updateActivity();
-    onSettingsChange({ selectedAudioDevice: deviceId });
-    // Update backend with selected device
-    invoke('set_audio_device', { deviceId })
-      .catch((err) => console.error('Failed to set audio device:', err));
-  };
-
-  const getAudioDeviceLabel = (device: AudioDevice) => {
-    let label = device.name;
-    if (device.is_builtin) {
-      label += ' (Built-in)';
-    } else if (device.is_default) {
-      label += ' (System Default)';
-    }
-    return label;
-  };
+  const micLabel = mic ? 'Mute microphone' : 'Enable microphone';
 
   return (
-    <div className="settings-panel">
-      {/* Status bar: Output location and clips counter */}
-
-      {/* Capture settings */}
-      <div className="capture-settings">
-        <div className="setting-group">
-          <label className="setting-label">Capture Mode</label>
-          <div className="button-group" role="group" aria-label="Capture mode">
-            <button
-              onClick={() => handleCaptureModeChange('full')}
-              className={`capture-button ${settings.captureMode === 'full' ? 'active' : ''}`}
-              aria-pressed={settings.captureMode === 'full'}
-              title="Full Screen"
-            >
-              🖥️ Full Screen
-            </button>
-            <button
-              onClick={() => handleCaptureModeChange('region')}
-              className={`capture-button ${settings.captureMode === 'region' ? 'active' : ''}`}
-              aria-pressed={settings.captureMode === 'region'}
-              title="Region"
-            >
-              ✂️ Region
-            </button>
+    <section className="capture-bar" aria-label="Capture">
+      <button className="capture-option" disabled={locked} onClick={() => open('frame')}
+        aria-label={'Capture area, ' + label} title="Choose capture area">
+        {frame ? <Crop size={18} /> : <Monitor size={18} />} {label} <ChevronDown size={14} />
+      </button>
+      <Shutter capture={capture} status={status} disabled={!hasProject || !isMac}
+        onPair={onPair} onError={onError} />
+      <div className="audio-option">
+        <button disabled={busy || locked} aria-label={micLabel} title={micLabel}
+          onClick={async () => {
+            setBusy(true);
+            try { await toggleMic(); }
+            catch (err) { onError(String(err)); }
+            finally { setBusy(false); }
+          }}>
+          {mic ? <Mic size={18} /> : <MicOff size={18} />} {mic ? 'Mic on' : 'Mic off'}
+        </button>
+        <button disabled={locked} title="Microphone settings" aria-label="Microphone settings"
+          onClick={() => open('audio')}><ChevronDown size={14} /></button>
+      </div>
+      {sheet === 'frame' && (
+        <Sheet title="Capture area" onClose={() => setSheet(null)}>
+          <p>{frame ? label + ' · ' + frame[2] + ' × ' + frame[3] + ' pt.' : 'Full screen selected.'}
+            {remoteActive ? ' The iPhone shutter needs a 9:16 frame.' : !frame && ' Choose a shape, then drag on your display.'}</p>
+          <div className="frame-options">
+            {frames.map(({ ratio, Icon, label: name }) => (
+              <button key={ratio} disabled={busy || locked || (remoteActive && ratio !== '9:16')}
+                aria-pressed={!!frame && aspect === ratio} onClick={() => chooseRegion(ratio)}>
+                <Icon size={24} />{name}<small>{ratio === 'none' ? 'Any size' : ratio}</small>
+              </button>
+            ))}
           </div>
-        </div>
-        
-        <div className="setting-group">
-          <label className="setting-label">Aspect Ratio</label>
-          <div className="button-group" role="group" aria-label="Aspect ratio">
-            <button
-              onClick={() => handleAspectChange('16:9')}
-              className={`aspect-button ${settings.aspectRatio === '16:9' ? 'active' : ''}`}
-              aria-pressed={settings.aspectRatio === '16:9'}
-            >
-              16:9
-            </button>
-            <button
-              onClick={() => handleAspectChange('9:16')}
-              className={`aspect-button ${settings.aspectRatio === '9:16' ? 'active' : ''}`}
-              aria-pressed={settings.aspectRatio === '9:16'}
-            >
-              9:16
-            </button>
-            <button
-              onClick={() => handleAspectChange('none')}
-              className={`aspect-button ${settings.aspectRatio === 'none' ? 'active' : ''}`}
-              aria-pressed={settings.aspectRatio === 'none'}
-            >
-              Free
-            </button>
-          </div>
-        </div>
-
-        <div className="setting-group checkboxes">
-          <div className="toggle-option">
-            <input
-              type="checkbox"
-              id="scale-toggle"
-              checked={settings.scaleToPreset}
-              onChange={handleScaleToggle}
-              className="toggle-input"
-              aria-label="Scale to preset resolution"
-            />
-            <label htmlFor="scale-toggle" className="toggle-label">
-              Scale to preset
-            </label>
-          </div>
-          <div className="toggle-option">
-            <input
-              type="checkbox"
-              id="mic-toggle"
-              checked={settings.micEnabled}
-              onChange={handleMicToggle}
-              className="toggle-input"
-              aria-label="Enable microphone"
-            />
-            <label htmlFor="mic-toggle" className="toggle-label">
-              🎤 Microphone
-            </label>
-          </div>
-        </div>
-
-        {/* Audio Device Selector - Only show when mic is enabled */}
-        {settings.micEnabled && (
-          <div className="setting-group">
-            <label htmlFor="audio-device-select" className="setting-label">
-              Audio Input
-            </label>
-            <select
-              id="audio-device-select"
-              value={settings.selectedAudioDevice || ''}
-              onChange={(e) => handleAudioDeviceChange(e.target.value)}
-              className="audio-device-select"
-              disabled={loadingDevices}
-              aria-label="Select audio input device"
-            >
-              {loadingDevices ? (
-                <option>Loading devices...</option>
-              ) : audioDevices.length === 0 ? (
-                <option>No devices found</option>
-              ) : (
-                audioDevices.map((device) => (
-                  <option key={device.id} value={device.id}>
-                    {getAudioDeviceLabel(device)}
-                  </option>
-                ))
-              )}
+          {frame && <p>Drag inside the existing frame to move it, or draw a new one.</p>}
+          {!remoteActive && <button className="secondary-action" disabled={!frame || busy || locked}
+            onClick={() => act(async () => {
+              await invoke('clear_capture_region');
+              await refresh();
+              setSheet(null);
+            })}><Monitor size={16} /> Use full screen</button>}
+          <StatusIndicator locked={locked || remoteActive} />
+          {isMac && <button className="secondary-action" disabled={busy || locked}
+            onClick={() => act(async () => setNotice(await invoke<string>('authorize_capture')))}>
+            Check screen recording access
+          </button>}
+          {notice && <p role="status">{notice}</p>}
+          {error && <p role="alert">{error}</p>}
+        </Sheet>
+      )}
+      {sheet === 'audio' && (
+        <Sheet title="Microphone" onClose={() => setSheet(null)}>
+          <label className="check-row"><input type="checkbox" checked={mic} disabled={busy || locked}
+            onChange={() => act(toggleMic)} />Record microphone audio</label>
+          <label>Input device
+            <select value={settings.selectedAudioDevice ?? ''} disabled={busy || locked || !mic || !devices.length}
+              onChange={e => {
+                const deviceId = e.target.value;
+                void act(async () => {
+                  await invoke('set_audio_device', { deviceId });
+                  onSettingsChange({ selectedAudioDevice: deviceId });
+                });
+              }}>
+              <option value="" disabled>Automatic</option>
+              {devices.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
-          </div>
-        )}
-      </div>
-
-      {/* Hotkey instruction */}
-      <div className="hotkey-instruction">
-        <div className="hotkey-badge">
-          {navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'}+Shift+R
-        </div>
-        <span className="instruction-text">Hold to record</span>
-      </div>
-    </div>
+          </label>
+          {isMac && <p>When you choose iPhone narration in Pulse Cam, the phone records your voice instead of the Mac.</p>}
+          {error && <p role="alert">{error}</p>}
+        </Sheet>
+      )}
+    </section>
   );
 }

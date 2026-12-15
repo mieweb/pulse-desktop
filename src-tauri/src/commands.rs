@@ -2,6 +2,8 @@ use tauri::{State, AppHandle, Manager, Emitter};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use tokio::sync::oneshot;
 use std::time::{Duration, Instant};
 use crate::state::{AppState, PreInitStatus, SelectedFrame};
 use crate::events;
@@ -23,453 +25,278 @@ use crate::capture::windows::ScreenCapturer;
 /// This includes AVAssetWriter initialization, ScreenCaptureKit activation, and thread overhead
 pub const HOTKEY_TO_RECORDING_THRESHOLD_MS: u128 = 250;
 
-// Global state to track if we're currently recording
-static IS_RECORDING: AtomicBool = AtomicBool::new(false);
-
-// Global state to track if capturer is initializing (prevents recording during re-init)
 static IS_INITIALIZING: AtomicBool = AtomicBool::new(false);
+static LOCAL_SHUTTER: Mutex<LocalShutter> = Mutex::new(LocalShutter::Idle);
 
-// Global state to track if recording has actually started (vs just initiated)
-static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutterInput {
+    Shortcut,
+    Button,
+}
 
-#[cfg(target_os = "macos")]
-pub fn local_recording() -> bool { IS_RECORDING.load(Ordering::SeqCst) || RECORDING_ACTIVE.load(Ordering::SeqCst) }
+enum LocalShutter {
+    Idle,
+    Held(ShutterInput, oneshot::Sender<()>),
+    Finishing,
+}
+
+impl LocalShutter {
+    fn press(&mut self, input: ShutterInput) -> Result<oneshot::Receiver<()>, String> {
+        if !matches!(self, Self::Idle) {
+            return Err("Finish the current recording first.".into());
+        }
+        let (stop, released) = oneshot::channel();
+        *self = Self::Held(input, stop);
+        Ok(released)
+    }
+
+    fn release(&mut self, input: ShutterInput) {
+        if matches!(self, Self::Held(owner, _) if *owner == input) {
+            if let Self::Held(_, stop) = std::mem::replace(self, Self::Finishing) {
+                // A release during native startup must survive until the recorder can stop.
+                let _ = stop.send(());
+            }
+        }
+    }
+}
+
+pub fn local_recording() -> bool {
+    !matches!(*LOCAL_SHUTTER.lock().unwrap(), LocalShutter::Idle)
+}
+
+// Keep the idle check and the destination change atomic with respect to a press.
+fn lock_destination(shutter: &Mutex<LocalShutter>) -> Result<MutexGuard<'_, LocalShutter>, String> {
+    let guard = shutter.lock().unwrap();
+    if !matches!(*guard, LocalShutter::Idle) {
+        return Err("Finish the recording before changing projects.".into());
+    }
+    Ok(guard)
+}
 
 /// Setup global shortcut during app initialization
 pub fn setup_global_shortcut(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
-    // Register Cmd+Shift+R (macOS) or Ctrl+Shift+R (Windows)
     #[cfg(target_os = "macos")]
     let shortcut = "CmdOrCtrl+Shift+R";
-    
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     let shortcut = "Ctrl+Shift+R";
-    
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let shortcut = "Ctrl+Shift+R";
-    
-    let shortcut: Shortcut = shortcut.parse()?;
-    let _app_handle = app.clone();
-    
-    app.global_shortcut().on_shortcut(shortcut, move |app, _shortcut, event| {
-        debug!("Hotkey event: state={:?}", event.state);
-        
-        #[cfg(target_os = "macos")]
-        if crate::remote::active() { return; }
 
-        match event.state {
+    let shortcut: Shortcut = shortcut.parse()?;
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _, event| match event.state {
             ShortcutState::Pressed => {
-                // Key pressed - start recording
-                if !IS_RECORDING.swap(true, Ordering::SeqCst) {
-                    // Check if capturer is still initializing
-                    if IS_INITIALIZING.load(Ordering::SeqCst) {
-                        warn!("⏳ Capturer still initializing from previous recording - please wait");
-                        IS_RECORDING.store(false, Ordering::SeqCst);
-                        return;
-                    }
-                    
-                    let press_time = std::time::Instant::now();
-                    info!("🎬 Starting recording at {:?}...", press_time);
-                    
-                    // Check if we have a current project before starting
-                    let state = app.state::<AppState>();
-                    let current_project = {
-                        let project = state.current_project.lock().unwrap();
-                        project.clone()
-                    };
-                    
-                    // If no project is selected, emit event and stop recording
-                    if current_project.is_none() {
-                        warn!("⚠️  No project selected - requesting project name");
-                        let _ = events::emit_project_required(app);
-                        IS_RECORDING.store(false, Ordering::SeqCst);
-                        return;
-                    }
-                    
-                    // Pause filesystem watcher during recording
-                    {
-                        let control = state.watcher_control.lock().unwrap();
-                        if let Some(watcher) = control.as_ref() {
-                            watcher.pause();
-                        }
-                    }
-                    
-                    let _ = events::emit_status(app, "recording");
-                    
-                    // Check if we already have a pre-initialized capturer
-                    let capturer_ready = {
-                        let cap = state.capturer.lock().unwrap();
-                        cap.is_some()
-                    };
-                    
-                    if capturer_ready {
-                        // Fast path: capturer already initialized
-                        info!("⚡ Using pre-initialized capturer (fast path)");
-                        let app_clone = app.clone();
-                        std::thread::spawn(move || {
-                            let state = app_clone.state::<AppState>();
-                            
-                            // Get capture region from state
-                            let capture_region = {
-                                let region = state.capture_region.lock().unwrap();
-                                *region
-                            };
-                            
-                            // Take capturer from state
-                            let capturer_option = {
-                                let mut cap = state.capturer.lock().unwrap();
-                                cap.take()
-                            };
-                            
-                            if let Some(mut capturer) = capturer_option {
-                                let runtime = tokio::runtime::Runtime::new().unwrap();
-                                match runtime.block_on(capturer.start_recording(capture_region)) {
-                                    Ok(_) => {
-                                        let elapsed = press_time.elapsed();
-                                        info!("✅ Screen capture started in {:?}", elapsed);
-                                        
-                                        // Update last activity
-                                        if let Ok(mut activity) = state.last_activity.lock() {
-                                            *activity = Instant::now();
-                                        }
-                                        
-                                        // Mark recording as actually active now
-                                        RECORDING_ACTIVE.store(true, Ordering::SeqCst);
-                                        
-                                        if elapsed.as_millis() > HOTKEY_TO_RECORDING_THRESHOLD_MS {
-                                            error!("⚠️  SLOW START DETECTED: {:?} from key press to recording started", elapsed);
-                                            error!("💔 We sincerely apologize - you may have lost the first {:?} of your recording.", elapsed);
-                                            error!("🔧 This should not happen with pre-initialization. Please report this issue.");
-                                        }
-                                        
-                                        // Store capturer back in state
-                                        let mut cap = state.capturer.lock().unwrap();
-                                        *cap = Some(capturer);
-                                    }
-                                    Err(e) => {
-                                        error!("❌ Failed to start recording: {}", e);
-                                        let _ = events::emit_error(&app_clone, "CAPTURE_ERROR", &e);
-                                        IS_RECORDING.store(false, Ordering::SeqCst);
-                                        RECORDING_ACTIVE.store(false, Ordering::SeqCst); // Clear active flag on error
-                                        let _ = events::emit_status(&app_clone, "idle");
-                                        
-                                        // Resume filesystem watcher on error
-                                        {
-                                            let control = state.watcher_control.lock().unwrap();
-                                            if let Some(watcher) = control.as_ref() {
-                                                watcher.resume();
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                error!("❌ Capturer was expected but not found!");
-                                let _ = events::emit_error(&app_clone, "CAPTURE_ERROR", "Capturer initialization failed");
-                                IS_RECORDING.store(false, Ordering::SeqCst);
-                                RECORDING_ACTIVE.store(false, Ordering::SeqCst); // Clear active flag on error
-                                let _ = events::emit_status(&app_clone, "idle");
-                                
-                                // Resume filesystem watcher
-                                {
-                                    let control = state.watcher_control.lock().unwrap();
-                                    if let Some(watcher) = control.as_ref() {
-                                        watcher.resume();
-                                    }
-                                }
-                            }
-                        });
-                    } else {
-                        // Auto-initialize path: capturer was sleeping, wake it up automatically
-                        info!("💤 Capturer was sleeping - auto-initializing for recording...");
-                        warn!("⏳ Auto-initialization will add ~2-3 seconds to recording start time");
-                        
-                        // Emit status change to show we're waking up
-                        let _ = events::emit_pre_init_status(app, "Initializing");
-                        
-                        let app_clone = app.clone();
-                        std::thread::spawn(move || {
-                            let state = app_clone.state::<AppState>();
-                            
-                            // Get output folder and current project
-                            let (base_output_folder, current_project) = {
-                                let folder = state.output_folder.lock().unwrap();
-                                let project = state.current_project.lock().unwrap();
-                                (folder.clone(), project.clone())
-                            };
-                            
-                            // At this point we know current_project is Some(), so unwrap is safe
-                            let project_name = current_project.unwrap();
-                            let output_folder = base_output_folder.join(&project_name);
-                            
-                            // Create output folder if it doesn't exist
-                            if let Err(e) = std::fs::create_dir_all(&output_folder) {
-                                error!("Failed to create output folder: {}", e);
-                                let _ = events::emit_error(&app_clone, "FOLDER_ERROR", &format!("Failed to create output folder: {}", e));
-                                IS_RECORDING.store(false, Ordering::SeqCst);
-                                let _ = events::emit_status(&app_clone, "idle");
-                                
-                                // Resume filesystem watcher on error
-                                {
-                                    let control = state.watcher_control.lock().unwrap();
-                                    if let Some(watcher) = control.as_ref() {
-                                        watcher.resume();
-                                    }
-                                }
-                                return;
-                            }
-                            
-                            // Get mic_enabled from state
-                            let mic_enabled = {
-                                let mic = state.mic_enabled.lock().unwrap();
-                                *mic
-                            };
-                            
-                            // Get selected audio device from state
-                            let audio_device_id = {
-                                let device = state.selected_audio_device.lock().unwrap();
-                                device.clone()
-                            };
-                            
-                            // Get capture region from state
-                            let capture_region = {
-                                let region = state.capture_region.lock().unwrap();
-                                *region
-                            };
-                            
-                            // Create capturer
-                            let mut capturer = ScreenCapturer::new(output_folder, mic_enabled, audio_device_id);
-                            
-                            // Pre-initialize capturer before starting recording (blocking call)
-                            let runtime = tokio::runtime::Runtime::new().unwrap();
-                            match runtime.block_on(capturer.pre_initialize(capture_region)) {
-                                Ok(()) => {
-                                    // Now start recording
-                                    match runtime.block_on(capturer.start_recording(capture_region)) {
-                                        Ok(_) => {
-                                            let elapsed = press_time.elapsed();
-                                            info!("✅ Screen capture started in {:?}", elapsed);
-                                            info!("⏰ Auto-initialization took {:?} - recording started successfully", elapsed);
-                                            
-                                            // Mark recording as active
-                                            RECORDING_ACTIVE.store(true, Ordering::SeqCst);
-                                            
-                                            // Store capturer in state
-                                            let mut cap = state.capturer.lock().unwrap();
-                                            *cap = Some(capturer);
-                                        }
-                                        Err(e) => {
-                                            error!("❌ Failed to start recording after pre-initialization: {}", e);
-                                            let _ = events::emit_error(&app_clone, "CAPTURE_ERROR", &e);
-                                            IS_RECORDING.store(false, Ordering::SeqCst);
-                                            RECORDING_ACTIVE.store(false, Ordering::SeqCst);
-                                            let _ = events::emit_status(&app_clone, "idle");
-                                            
-                                            // Resume filesystem watcher on error
-                                            {
-                                                let control = state.watcher_control.lock().unwrap();
-                                                if let Some(watcher) = control.as_ref() {
-                                                    watcher.resume();
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("❌ Failed to pre-initialize capturer for auto-wake recording: {}", e);
-                                    let _ = events::emit_error(&app_clone, "CAPTURE_ERROR", &e);
-                                    IS_RECORDING.store(false, Ordering::SeqCst);
-                                    RECORDING_ACTIVE.store(false, Ordering::SeqCst);
-                                    let _ = events::emit_status(&app_clone, "idle");
-                                    
-                                    // Resume filesystem watcher on error
-                                    {
-                                        let control = state.watcher_control.lock().unwrap();
-                                        if let Some(watcher) = control.as_ref() {
-                                            watcher.resume();
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    }
-                } else {
-                    warn!("⚠️  Already recording, ignoring press");
+                if let Err(error) = press_shutter(app, ShutterInput::Shortcut) {
+                    debug!("Ignoring shortcut press: {error}");
                 }
             }
-            ShortcutState::Released => {
-                // Key released - stop recording
-                if IS_RECORDING.swap(false, Ordering::SeqCst) {
-                    // Check if recording has actually started
-                    if !RECORDING_ACTIVE.load(Ordering::SeqCst) {
-                        warn!("⏳ Recording initiated but not yet started - waiting for it to begin...");
-                        // Wait a bit for recording to actually start (max 200ms)
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        
-                        // Check again
-                        if !RECORDING_ACTIVE.load(Ordering::SeqCst) {
-                            warn!("⚠️  Recording never started, canceling...");
-                            let _ = events::emit_status(app, "idle");
-                            return;
-                        }
-                    }
-                    
-                    info!("⏹️  Stopping recording...");
-                    
-                    // Immediately transition to idle to allow rapid re-recording
-                    let _ = events::emit_status(app, "idle");
-                    
-                    // Stop actual screen capture in background thread
-                    let app_clone = app.clone();
-                    std::thread::spawn(move || {
-                        let state = app_clone.state::<AppState>();
-                        
-                        // Get capturer from state (take ownership to release lock immediately)
-                        let capturer_option = {
-                            let mut cap = state.capturer.lock().unwrap();
-                            cap.take()
-                        }; // Lock is released here
-                        
-                        if let Some(mut capturer) = capturer_option {
-                            let runtime = tokio::runtime::Runtime::new().unwrap();
-                            match runtime.block_on(capturer.stop_recording()) {
-                                Ok((path, duration_seconds)) => {
-                                    // Clear recording active flag
-                                    RECORDING_ACTIVE.store(false, Ordering::SeqCst);
-                                    
-                                    // Convert duration to milliseconds
-                                    let duration_ms = (duration_seconds * 1000.0) as u64;
-                                    
-                                    info!("✅ Recording saved to: {:?}, duration: {:.2}s", path, duration_seconds);
-                                    
-                                    // Increment clip count
-                                    {
-                                        let mut count = state.clip_count.lock().unwrap();
-                                        *count += 1;
-                                    }
-                                    
-                                    // Add timeline entry if we have a current project
-                                    let current_project = {
-                                        let project = state.current_project.lock().unwrap();
-                                        project.clone()
-                                    };
-                                    
-                                    if let Some(_project_name) = current_project {
-                                        let filename = path.file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or("recording.mp4")
-                                            .to_string();
-                                        
-                                        // Use actual duration from recording
-                                        let aspect_ratio = "none".to_string(); // Will be updated with actual aspect ratio
-                                        let width = 1920; // Will be updated with actual width
-                                        let height = 1080; // Will be updated with actual height
-                                        
-                                        // Add timeline entry using the runtime we have  
-                                        let app_handle_clone = app_clone.clone();
-                                        let _ = runtime.block_on(async {
-                                            if let Err(e) = add_timeline_entry(
-                                                filename,
-                                                duration_ms, // Now using actual duration
-                                                aspect_ratio,
-                                                width,
-                                                height,
-                                                app_handle_clone.state::<AppState>()
-                                            ).await {
-                                                error!("Failed to add timeline entry: {}", e);
-                                            }
-                                        });
-                                    }
-                                    
-                                    // Emit clip saved event with actual duration
-                                    let _ = events::emit_clip_saved(&app_clone, events::ClipSavedEvent {
-                                        path: path.to_string_lossy().to_string(),
-                                        duration_ms, // Now using actual duration
-                                    });
-                                    
-                                    // Re-initialize capturer for next recording (in background)
-                                    {
-                                        let current_project = state.current_project.lock().unwrap().clone();
-                                        if let Some(_project_name) = current_project {
-                                            info!("🔄 Re-initializing capturer for next recording...");
-                                            
-                                            // Set initializing flag to prevent recording during re-init
-                                            IS_INITIALIZING.store(true, Ordering::SeqCst);
-                                            
-                                            let output_folder = state.output_folder.lock().unwrap().clone();
-                                            let mic_enabled = state.mic_enabled.lock().unwrap().clone();
-                                            let audio_device_id = state.selected_audio_device.lock().unwrap().clone();
-                                            let capture_region = state.capture_region.lock().unwrap().clone();
-                                            let project_folder = output_folder.join(_project_name);
-                                            
-                                            // Create new capturer
-                                            let mut new_capturer = ScreenCapturer::new(project_folder, mic_enabled, audio_device_id);
-                                            
-                                            // Pre-initialize in background using Tauri's async runtime
-                                            let app_for_spawn = app_clone.clone();
-                                            tauri::async_runtime::spawn(async move {
-                                                match new_capturer.pre_initialize(capture_region).await {
-                                                    Ok(_) => {
-                                                        info!("✅ Capturer re-initialized for next recording");
-                                                        // Store back in state
-                                                        let state = app_for_spawn.state::<AppState>();
-                                                        let mut cap = state.capturer.lock().unwrap();
-                                                        *cap = Some(new_capturer);
-                                                        
-                                                        // Clear initializing flag - ready to record again
-                                                        IS_INITIALIZING.store(false, Ordering::SeqCst);
-                                                    }
-                                                    Err(e) => {
-                                                        warn!("⚠️  Failed to re-initialize capturer: {}", e);
-                                                        // Clear initializing flag even on error
-                                                        IS_INITIALIZING.store(false, Ordering::SeqCst);
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    }
-                                    
-                                    // Resume filesystem watcher AFTER clip is fully processed and event emitted
-                                    {
-                                        let control = state.watcher_control.lock().unwrap();
-                                        if let Some(watcher) = control.as_ref() {
-                                            watcher.resume();
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("❌ Failed to stop recording: {}", e);
-                                    let _ = events::emit_error(&app_clone, "SAVE_ERROR", &e);
-                                    
-                                    // Clear recording active flag even on error
-                                    RECORDING_ACTIVE.store(false, Ordering::SeqCst);
-                                    
-                                    // Resume filesystem watcher even on error
-                                    {
-                                        let control = state.watcher_control.lock().unwrap();
-                                        if let Some(watcher) = control.as_ref() {
-                                            watcher.resume();
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            warn!("⚠️  No active capturer to stop");
-                            RECORDING_ACTIVE.store(false, Ordering::SeqCst); // Clear flag even if no capturer
-                        }
-                    });
-                } else {
-                    warn!("⚠️  Not recording, ignoring release");
-                }
-            }
-        }
-    })?;
-    
+            ShortcutState::Released => release_shutter(ShutterInput::Shortcut),
+        })?;
     info!("✅ Global shortcut registered: {}", shortcut);
     Ok(())
+}
+
+fn press_shutter(app: &AppHandle, input: ShutterInput) -> Result<(), String> {
+    let pressed_at = Instant::now();
+    let state = app.state::<AppState>();
+    let released = {
+        // remote_open checks local_recording while holding its session lock. Its
+        // nonblocking active() check here makes claiming either shutter exclusive.
+        let mut shutter = LOCAL_SHUTTER.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        if crate::remote::active() {
+            return Err("Disconnect the phone remote before recording on the Mac.".into());
+        }
+        if IS_INITIALIZING.load(Ordering::SeqCst) {
+            return Err("Wait for screen capture to be ready.".into());
+        }
+        if state.current_project.lock().unwrap().is_none() {
+            drop(shutter);
+            let _ = events::emit_project_required(app);
+            return Err("Select a project before recording.".into());
+        }
+        shutter.press(input)?
+    };
+
+    if let Some(watcher) = state.watcher_control.lock().unwrap().as_ref() {
+        watcher.pause();
+    }
+    let _ = events::emit_status(app, "recording");
+
+    // One worker owns the native recorder throughout the take. Settings changes
+    // and idle cleanup can only replace the prepared recorder for the next take.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let result = tauri::async_runtime::block_on(record_local_take(&app, released, pressed_at));
+        if let Some(watcher) = state.watcher_control.lock().unwrap().as_ref() {
+            watcher.resume();
+        }
+        if let Err((code, message)) = result {
+            error!("{code}: {message}");
+            *state.pre_init_status.lock().unwrap() = PreInitStatus::NotInitialized;
+            let _ = events::emit_pre_init_status(&app, "NotInitialized");
+            let _ = events::emit_error(&app, code, &message);
+        }
+        let _ = events::emit_status(&app, "idle");
+        *LOCAL_SHUTTER.lock().unwrap() = LocalShutter::Idle;
+    });
+    Ok(())
+}
+
+fn release_shutter(input: ShutterInput) {
+    LOCAL_SHUTTER.lock().unwrap().release(input);
+}
+
+async fn record_local_take(
+    app: &AppHandle,
+    mut released: oneshot::Receiver<()>,
+    pressed_at: Instant,
+) -> Result<(), (&'static str, String)> {
+    let state = app.state::<AppState>();
+    let region = *state.capture_region.lock().unwrap();
+    let project = state.current_project.lock().unwrap().clone().ok_or((
+        "CAPTURE_ERROR",
+        "Select a project before recording.".to_owned(),
+    ))?;
+    let directory = state.output_folder.lock().unwrap().join(project);
+    let mic = *state.mic_enabled.lock().unwrap();
+    let device = state.selected_audio_device.lock().unwrap().clone();
+    let prepared = state.capturer.lock().unwrap().take();
+    // An earlier project's background preparation can finish after a newer one.
+    #[cfg(target_os = "macos")]
+    let prepared = prepared.filter(|capturer| {
+        capturer.matches_configuration(&directory, mic, device.as_deref(), region)
+    });
+    let mut capturer = if let Some(capturer) = prepared {
+        capturer
+    } else {
+        fs::create_dir_all(&directory).map_err(|e| ("FOLDER_ERROR", e.to_string()))?;
+        let mut capturer = ScreenCapturer::new(directory, mic, device);
+        *state.pre_init_status.lock().unwrap() = PreInitStatus::Initializing;
+        let _ = events::emit_pre_init_status(app, "Initializing");
+        capturer
+            .pre_initialize(region)
+            .await
+            .map_err(|e| ("CAPTURE_ERROR", e))?;
+        *state.pre_init_status.lock().unwrap() = PreInitStatus::Ready;
+        let _ = events::emit_pre_init_status(app, "Ready");
+        capturer
+    };
+
+    if !matches!(
+        released.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ) {
+        // A tap that ended before startup should never begin capturing later.
+        *state.capturer.lock().unwrap() = Some(capturer);
+        return Ok(());
+    }
+    capturer
+        .start_recording(region)
+        .await
+        .map_err(|e| ("CAPTURE_ERROR", e))?;
+    *state.last_activity.lock().unwrap() = Instant::now();
+    let elapsed = pressed_at.elapsed();
+    if elapsed.as_millis() > HOTKEY_TO_RECORDING_THRESHOLD_MS {
+        warn!("Screen capture took {elapsed:?} to start");
+    }
+
+    let _ = released.await;
+    let _ = events::emit_status(app, "saving");
+    let (path, duration_seconds) = capturer
+        .stop_recording()
+        .await
+        .map_err(|e| ("SAVE_ERROR", e))?;
+    let duration_ms = (duration_seconds * 1000.0) as u64;
+    *state.clip_count.lock().unwrap() += 1;
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("recording.mp4");
+    if let Err(error) = add_timeline_entry(
+        filename.to_owned(),
+        duration_ms,
+        "none".to_owned(),
+        1920,
+        1080,
+        state.clone(),
+    )
+    .await
+    {
+        error!("Failed to add timeline entry: {error}");
+    }
+    let _ = events::emit_clip_saved(
+        app,
+        events::ClipSavedEvent {
+            path: path.to_string_lossy().to_string(),
+            duration_ms,
+        },
+    );
+
+    IS_INITIALIZING.store(true, Ordering::SeqCst);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = reinitialize_capturer_if_needed(app.state::<AppState>()).await {
+            warn!("Failed to prepare next recording: {error}");
+            *app.state::<AppState>().pre_init_status.lock().unwrap() =
+                PreInitStatus::NotInitialized;
+            let _ = events::emit_pre_init_status(&app, "NotInitialized");
+        }
+        IS_INITIALIZING.store(false, Ordering::SeqCst);
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod shutter_tests {
+    use super::{lock_destination, LocalShutter, ShutterInput::*};
+    use std::sync::Mutex;
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    #[test]
+    fn destination_is_locked_until_the_take_finishes_saving() {
+        let shutter = Mutex::new(LocalShutter::Idle);
+        let selecting = lock_destination(&shutter).unwrap();
+        assert!(shutter.try_lock().is_err());
+        drop(selecting);
+        let _stop = shutter.lock().unwrap().press(Button).unwrap();
+        assert!(lock_destination(&shutter).is_err());
+        shutter.lock().unwrap().release(Button);
+        assert!(lock_destination(&shutter).is_err());
+        *shutter.lock().unwrap() = LocalShutter::Idle;
+        assert!(lock_destination(&shutter).is_ok());
+    }
+
+    #[test]
+    fn only_the_input_that_pressed_can_release() {
+        for (owner, other) in [(Button, Shortcut), (Shortcut, Button)] {
+            let mut shutter = LocalShutter::Idle;
+            let mut stop = shutter.press(owner).unwrap();
+            assert!(shutter.press(other).is_err());
+            assert!(shutter.press(owner).is_err());
+            shutter.release(other);
+            assert_eq!(stop.try_recv(), Err(TryRecvError::Empty));
+            shutter.release(owner);
+            assert_eq!(stop.try_recv(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn quick_release_is_buffered_and_exclusive_through_save() {
+        let mut shutter = LocalShutter::Idle;
+        let mut stop = shutter.press(Button).unwrap();
+        shutter.release(Button);
+        shutter.release(Button);
+        assert!(shutter.press(Shortcut).is_err());
+        assert!(shutter.press(Button).is_err());
+        assert_eq!(stop.try_recv(), Ok(()));
+        assert!(matches!(shutter, LocalShutter::Finishing));
+    }
 }
 
 /// Set the output folder for recordings
 #[tauri::command]
 pub fn set_output_folder(path: String, state: State<AppState>) -> Result<(), String> {
+    let _destination = lock_destination(&LOCAL_SHUTTER)?;
     let path_buf = PathBuf::from(path);
     
     // Create directory if it doesn't exist
@@ -487,15 +314,17 @@ pub fn set_output_folder(path: String, state: State<AppState>) -> Result<(), Str
 
 /// Set microphone enabled state
 #[tauri::command]
-pub async fn set_mic_enabled(enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn set_mic_enabled(app: AppHandle, enabled: bool, state: State<'_, AppState>) -> Result<(), String> {
     {
         let mut mic = state.mic_enabled.lock()
             .map_err(|e| format!("Failed to lock mic_enabled: {}", e))?;
         *mic = enabled;
     }
     
-    // Re-initialize capturer with new mic setting if we have a project selected
-    reinitialize_capturer_if_needed(state).await?;
+    // The selection already applies to the next local or phone take, even if warming fails.
+    if let Err(error) = reinitialize_capturer_if_needed(state).await {
+        let _ = events::emit_error(&app, "capture-unavailable", &error);
+    }
     
     Ok(())
 }
@@ -508,7 +337,7 @@ pub async fn get_audio_devices() -> Result<Vec<screen_capture::AudioDevice>, Str
 
 /// Set selected audio device
 #[tauri::command]
-pub async fn set_audio_device(device_id: String, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn set_audio_device(app: AppHandle, device_id: String, state: State<'_, AppState>) -> Result<(), String> {
     {
         let mut device = state.selected_audio_device.lock()
             .map_err(|e| format!("Failed to lock selected_audio_device: {}", e))?;
@@ -517,8 +346,9 @@ pub async fn set_audio_device(device_id: String, state: State<'_, AppState>) -> 
     
     info!("🎤 Audio device changed to: {}", device_id);
     
-    // Re-initialize capturer with new device if we have a project selected
-    reinitialize_capturer_if_needed(state).await?;
+    if let Err(error) = reinitialize_capturer_if_needed(state).await {
+        let _ = events::emit_error(&app, "capture-unavailable", &error);
+    }
     
     Ok(())
 }
@@ -623,20 +453,15 @@ pub async fn init_hotkey() -> Result<String, String> {
     }
 }
 
-/// Start recording manually (for testing without hotkey)
+/// Keep press and release synchronous at the IPC boundary so quick taps stay ordered.
 #[tauri::command]
-pub async fn start_recording(_state: State<'_, AppState>) -> Result<(), String> {
-    debug!("Manual start recording triggered");
-    // TODO: Implement actual recording start
-    Ok(())
+pub fn start_recording(app: AppHandle) -> Result<(), String> {
+    press_shutter(&app, ShutterInput::Button)
 }
 
-/// Stop recording manually (for testing without hotkey)
 #[tauri::command]
-pub async fn stop_recording(_state: State<'_, AppState>) -> Result<String, String> {
-    debug!("Manual stop recording triggered");
-    // TODO: Implement actual recording stop
-    Ok("Recording stopped".to_string())
+pub fn stop_recording() {
+    release_shutter(ShutterInput::Button);
 }
 
 /// Performance settings structure
@@ -770,7 +595,7 @@ pub async fn set_capture_region(
     width: u32,
     height: u32,
 ) -> Result<(), String> {
-    if IS_RECORDING.load(Ordering::SeqCst) { return Err("Stop recording before reframing.".into()); }
+    if local_recording() { return Err("Stop recording before reframing.".into()); }
     #[cfg(target_os = "macos")]
     let frame = display_frame(&window, screen_capture::CaptureRegion { x, y, width, height })?;
     #[cfg(not(target_os = "macos"))]
@@ -793,7 +618,7 @@ pub async fn set_capture_region(
 /// Clear capture region (return to full screen)
 #[tauri::command]
 pub async fn clear_capture_region(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    if IS_RECORDING.load(Ordering::SeqCst) { return Err("Stop recording before reframing.".into()); }
+    if local_recording() { return Err("Stop recording before reframing.".into()); }
     {
         let mut region = state.capture_region.lock().unwrap();
         *region = None;
@@ -889,10 +714,13 @@ pub async fn close_region_selector(app: AppHandle) -> Result<(), String> {
 
 // Project management structures
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Project {
     pub name: String,
     pub created_at: String,
     pub video_count: u32,
+    pub cover_filename: Option<String>,
+    pub duration_ms: u64,
     pub last_modified: String,
 }
 
@@ -900,6 +728,12 @@ pub struct Project {
 pub struct TimelineEntry {
     pub id: String,
     pub filename: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    #[serde(rename = "deletedAt", alias = "deleted_at", skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
     #[serde(rename = "recordedAt", alias = "recorded_at")]
     pub recorded_at: String,
     #[serde(rename = "durationMs", alias = "duration_ms")]
@@ -910,6 +744,47 @@ pub struct TimelineEntry {
     pub notes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>, // SHA256 hash for file integrity and rename detection
+}
+
+#[cfg(test)]
+mod timeline_entry_tests {
+    use super::TimelineEntry;
+    use serde_json::{json, Value};
+
+    fn original_entry() -> Value {
+        json!({
+            "id": "one",
+            "filename": "recording-1.mp4",
+            "recordedAt": "2026-12-01T09:00:00Z",
+            "durationMs": 1250,
+            "aspect_ratio": "9:16",
+            "resolution": { "width": 360, "height": 640 },
+            "mic_enabled": false,
+            "notes": null,
+            "checksum": "existing checksum"
+        })
+    }
+
+    #[test]
+    fn older_entries_stay_visible_and_round_trip_unchanged() {
+        let original = original_entry();
+        let entry: TimelineEntry = serde_json::from_value(original.clone()).unwrap();
+        assert!(!entry.deleted);
+        assert_eq!(serde_json::to_value(entry).unwrap(), original);
+    }
+
+    #[test]
+    fn edits_and_soft_deletion_survive_reload_without_changing_the_file_reference() {
+        let mut edited = original_entry();
+        edited["label"] = json!("Café — take 2");
+        edited["deleted"] = json!(true);
+        edited["deletedAt"] = json!("2026-12-01T09:01:00Z");
+        let entry: TimelineEntry = serde_json::from_value(edited.clone()).unwrap();
+        let saved = serde_json::to_string(&entry).unwrap();
+        let restored: TimelineEntry = serde_json::from_str(&saved).unwrap();
+        assert!(restored.deleted);
+        assert_eq!(serde_json::to_value(restored).unwrap(), edited);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -939,6 +814,14 @@ pub struct TimelineMetadata {
     #[serde(rename = "defaultAspectRatio", alias = "default_aspect_ratio")]
     pub default_aspect_ratio: Option<String>,
     pub tags: Option<Vec<String>>,
+}
+
+impl ProjectTimeline {
+    fn update_totals(&mut self) {
+        let visible = self.entries.iter().filter(|entry| !entry.deleted);
+        self.metadata.total_videos = visible.clone().count() as u32;
+        self.metadata.total_duration = visible.map(|entry| entry.duration_ms).sum();
+    }
 }
 
 /// Get all available projects in the output folder
@@ -990,12 +873,17 @@ pub async fn get_projects(state: State<'_, AppState>) -> Result<Vec<Project>, St
                     Ok(content) => {
                         debug!("📖 Read timeline content ({} bytes) for {}", content.len(), project_name);
                         match serde_json::from_str::<ProjectTimeline>(&content) {
-                            Ok(timeline) => {
+                            Ok(mut timeline) => {
+                                timeline.update_totals();
                                 debug!("✅ Parsed timeline for {} ({} videos)", project_name, timeline.metadata.total_videos);
                                 projects.push(Project {
                                     name: project_name,
                                     created_at: timeline.created_at,
                                     video_count: timeline.metadata.total_videos,
+                                    cover_filename: timeline.entries.iter()
+                                        .find(|entry| !entry.deleted)
+                                        .map(|entry| entry.filename.clone()),
+                                    duration_ms: timeline.metadata.total_duration,
                                     last_modified: timeline.last_modified,
                                 });
                             }
@@ -1007,6 +895,8 @@ pub async fn get_projects(state: State<'_, AppState>) -> Result<Vec<Project>, St
                                     name: project_name,
                                     created_at: now.clone(),
                                     video_count: 0,
+                                    cover_filename: None,
+                                    duration_ms: 0,
                                     last_modified: now,
                                 });
                             }
@@ -1020,6 +910,8 @@ pub async fn get_projects(state: State<'_, AppState>) -> Result<Vec<Project>, St
                             name: project_name,
                             created_at: now.clone(),
                             video_count: 0,
+                            cover_filename: None,
+                            duration_ms: 0,
                             last_modified: now,
                         });
                     }
@@ -1032,6 +924,8 @@ pub async fn get_projects(state: State<'_, AppState>) -> Result<Vec<Project>, St
                     name: project_name,
                     created_at: now.clone(),
                     video_count: 0,
+                    cover_filename: None,
+                    duration_ms: 0,
                     last_modified: now,
                 });
             }
@@ -1051,6 +945,7 @@ pub async fn get_projects(state: State<'_, AppState>) -> Result<Vec<Project>, St
 /// Create a new project
 #[tauri::command]
 pub async fn create_project(project_name: String, state: State<'_, AppState>) -> Result<(), String> {
+    let _destination = lock_destination(&LOCAL_SHUTTER)?;
     if project_name.trim().is_empty() {
         return Err("Project name cannot be empty".to_string());
     }
@@ -1129,8 +1024,10 @@ pub async fn set_current_project(project_name: String, app: AppHandle, state: St
     }
 
     {
+        let _destination = lock_destination(&LOCAL_SHUTTER)?;
         let mut current = state.current_project.lock().map_err(|e| format!("Failed to lock current project: {}", e))?;
         *current = Some(project_name.clone());
+        IS_INITIALIZING.store(true, Ordering::SeqCst);
     }
     
     let project_set_time = start_time.elapsed();
@@ -1138,9 +1035,6 @@ pub async fn set_current_project(project_name: String, app: AppHandle, state: St
     
     // Pre-initialize capturer for instant recording startup
     info!("⚡ Pre-initializing capturer for project: {}", project_name);
-    
-    // Set initializing flag
-    IS_INITIALIZING.store(true, Ordering::SeqCst);
     
     let output_path = output_folder.join(&project_name);
     
@@ -1304,6 +1198,7 @@ pub async fn save_project_timeline(project_name: String, timeline: ProjectTimeli
     // Update lastModified timestamp
     let mut updated_timeline = timeline;
     updated_timeline.last_modified = chrono::Utc::now().to_rfc3339();
+    updated_timeline.update_totals();
 
     let json = serde_json::to_string_pretty(&updated_timeline)
         .map_err(|e| format!("Failed to serialize timeline: {}", e))?;
@@ -1434,6 +1329,7 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
     }
 
     // Step 5: Add new files that aren't in timeline
+    let previous_len = timeline.entries.len();
     let existing_filenames: std::collections::HashSet<String> = timeline.entries
         .iter()
         .map(|entry| entry.filename.clone())
@@ -1483,6 +1379,9 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
             let entry = TimelineEntry {
                 id: entry_id,
                 filename: filename.clone(),
+                label: None,
+                deleted: false,
+                deleted_at: None,
                 recorded_at: created_rfc3339,
                 duration_ms,
                 aspect_ratio,
@@ -1498,13 +1397,12 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
         }
     }
 
-    // Sort entries by recorded_at timestamp
-    timeline.entries.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+    // Preserve manual ordering when a new phone take lands in a project.
+    timeline.entries[previous_len..].sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
 
     // Update timeline metadata
     timeline.last_modified = chrono::Utc::now().to_rfc3339();
-    timeline.metadata.total_videos = timeline.entries.len() as u32;
-    timeline.metadata.total_duration = timeline.entries.iter().map(|e| e.duration_ms).sum();
+    timeline.update_totals();
 
     // Only save timeline if changes were detected (avoid infinite filesystem watcher loop)
     if changes_count > 0 {
@@ -1644,6 +1542,9 @@ pub async fn add_timeline_entry(
     let entry = TimelineEntry {
         id: entry_id,
         filename,
+        label: None,
+        deleted: false,
+        deleted_at: None,
         recorded_at: now.clone(),
         duration_ms,
         aspect_ratio,
@@ -1656,8 +1557,7 @@ pub async fn add_timeline_entry(
     // Add entry and update metadata
     timeline.entries.push(entry);
     timeline.last_modified = now;
-    timeline.metadata.total_videos = timeline.entries.len() as u32;
-    timeline.metadata.total_duration = timeline.entries.iter().map(|e| e.duration_ms).sum();
+    timeline.update_totals();
 
 
     // Save updated timeline
@@ -1674,13 +1574,8 @@ pub async fn add_timeline_entry(
 #[tauri::command]
 pub async fn get_pre_init_status(state: State<'_, AppState>) -> Result<String, String> {
     let status = state.pre_init_status.lock().map_err(|e| format!("Failed to lock pre_init_status: {}", e))?;
-    let status_str = match *status {
-        PreInitStatus::NotInitialized => "not_initialized",
-        PreInitStatus::Initializing => "initializing", 
-        PreInitStatus::Ready => "ready",
-        PreInitStatus::ShuttingDown => "shutting_down",
-    };
-    Ok(status_str.to_string())
+    // Match the values sent by pre-init-status-changed.
+    Ok(format!("{status:?}"))
 }
 
 /// Get the idle timeout setting in minutes
@@ -1922,6 +1817,8 @@ pub fn setup_window_focus_listeners(app_handle: AppHandle) {
                         // Window gained focus - handle sync
                         handle_window_focus_gained_sync(app_clone);
                     } else {
+                        // A webview can lose the matching pointer-up on focus loss.
+                        release_shutter(ShutterInput::Button);
                         // Window lost focus - handle sync
                         handle_window_focus_lost_sync(app_clone);
                     }

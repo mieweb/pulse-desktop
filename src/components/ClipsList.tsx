@@ -1,547 +1,336 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { TimelineEntry } from '../types';
+import { Film, FolderPlus, GripVertical, Mic, Play, Plus, Redo2, Trash2, Undo2 } from 'lucide-react';
+import type { ProjectTimeline, TimelineEntry } from '../types';
 import { useUndoRedo } from '../hooks/useUndoRedo';
 import { useActivity } from '../hooks/useActivity';
+import { formatDuration } from '../formatDuration';
+import { ClipThumbnail } from './ClipThumbnail';
 import './ClipsList.css';
 
 interface ClipsListProps {
   projectName: string | null;
   outputFolder: string;
-  onClipsUpdate?: (count: number) => void;
+  refreshKey?: string | number;
+  onNewProject?: () => void;
+  onClipsUpdate: () => void;
   debugDragDrop?: boolean;
   debugAriaFocus?: boolean;
 }
 
-// Drag-drop reordering with visual drop indicator
-export default function ClipsList({ 
-  projectName, 
-  outputFolder, 
-  onClipsUpdate,
-  debugAriaFocus = false
-}: ClipsListProps) {
+const dateFormat = new Intl.DateTimeFormat(undefined, {
+  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+});
+const dayFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+const timeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: 'medium' });
+const remoteFile = /^remote-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.mp4$/i;
+
+function clipName(clip: TimelineEntry) {
+  if (clip.label) return clip.label;
+  if (remoteFile.test(clip.filename)) {
+    const date = new Date(clip.recordedAt);
+    return Number.isFinite(date.getTime()) ? `iPhone take · ${timeFormat.format(date)}` : 'iPhone take';
+  }
+  return clip.filename.replace(/^recording-(\d+)\.mp4$/i, 'Recording $1');
+}
+
+// Rust currently sends a mix of camelCase and snake_case. Preserve the original
+// fields for round trips, including native-only metadata.
+function ClipMetadata({ clip }: { clip: TimelineEntry & { mic_enabled?: boolean; aspect_ratio?: string } }) {
+  const duration = formatDuration(clip.durationMs);
+  const recordedAt = new Date(clip.recordedAt);
+  const formatter = !clip.label && remoteFile.test(clip.filename) ? dayFormat : dateFormat;
+  const reconciled = clip.notes === 'Added during timeline reconciliation';
+  const aspect = clip.aspect_ratio ?? clip.aspectRatio;
+  const mic = clip.mic_enabled ?? clip.micEnabled;
+  // Reconciliation guesses the capture settings. New recordings with aspect
+  // "none" also contain a placeholder resolution.
+  const showSize = !reconciled && aspect && aspect !== 'none' && clip.resolution.width > 0 && clip.resolution.height > 0;
+
+  return (
+    <div className="clip-metadata">
+      {duration && <span title={reconciled ? 'Approximate duration' : 'Duration'}>{reconciled && '≈'}{duration}</span>}
+      {showSize && <span>{clip.resolution.width}×{clip.resolution.height} · {aspect}</span>}
+      {Number.isFinite(recordedAt.getTime()) && (
+        <time dateTime={clip.recordedAt} title={recordedAt.toLocaleString()}>{formatter.format(recordedAt)}</time>
+      )}
+      {!reconciled && mic && <Mic size={13} role="img" aria-label="Microphone enabled" />}
+    </div>
+  );
+}
+
+export default function ClipsList(props: ClipsListProps) {
+  if (!props.projectName) {
+    return (
+      <section className="clips-list" aria-label="Clips">
+        <div className="clips-empty">
+          <FolderPlus size={34} strokeWidth={1.5} aria-hidden="true" />
+          <strong>Choose a project</strong>
+          <p>Select or create a project to start recording.</p>
+          {props.onNewProject && (
+            <button className="primary-action" type="button" onClick={props.onNewProject}>
+              <Plus size={16} aria-hidden="true" /> New project
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  // Editing state and undo history belong to one project only.
+  return <ProjectClips key={`${props.outputFolder}/${props.projectName}`} {...props} projectName={props.projectName} />;
+}
+
+function ProjectClips({
+  projectName, outputFolder, refreshKey, onClipsUpdate, debugAriaFocus, debugDragDrop,
+}: ClipsListProps & { projectName: string }) {
   const { updateActivity } = useActivity();
-  const { state: clips, setState: setClips, canUndo, canRedo, undo, redo } = useUndoRedo<TimelineEntry[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
-  const [dropIndicatorPosition, setDropIndicatorPosition] = useState<number | null>(null);
+  const { state: clips, setState: setClips, canUndo, canRedo, undo, redo, clearHistory } = useUndoRedo<TimelineEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [drag, setDrag] = useState<{ from: number; to: number } | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState('');
-  const [focusedClipId, setFocusedClipId] = useState<string | null>(null);
+  const visibleClips = clips.filter(clip => !clip.deleted);
+  const duration = formatDuration(visibleClips.reduce((total, clip) => total + clip.durationMs, 0));
+  const previousClips = useRef(clips);
+  const writes = useRef(Promise.resolve());
 
-  // Debounced save to backend
-  const saveTimeline = async (updatedClips: TimelineEntry[]) => {
-    if (!projectName) return;
-
-    try {
-      // Get the full timeline structure
-      const timeline = await invoke<{ entries: TimelineEntry[]; projectName: string; createdAt: string; lastModified: string; metadata: any }>('get_project_timeline', { projectName });
-      
-      // Update with new clips
-      timeline.entries = updatedClips;
-      
-      await invoke('save_project_timeline', { 
-        projectName, 
-        timeline 
-      });
-    } catch (err) {
-      console.error('Failed to save timeline:', err);
-    }
-  };
-
-  // Load clips when project changes
   useEffect(() => {
-    if (!projectName) {
-      setClips([]);
-      return;
-    }
-
-    const loadClips = async () => {
-      setLoading(true);
+    let cancelled = false;
+    async function loadClips() {
       try {
-        const timeline = await invoke<{ entries: TimelineEntry[] }>('get_project_timeline', { projectName });
-        // Filter out soft-deleted clips and sort by recordedAt (newest first)
-        const activeClips = timeline.entries.filter(clip => !clip.deleted);
-        const sorted = [...activeClips].sort((a, b) => 
-          new Date(b.recordedAt).getTime() - new Date(a.recordedAt).getTime()
-        );
-        setClips(sorted, false); // false = don't create undo checkpoint for initial load
-        onClipsUpdate?.(sorted.length);
+        await writes.current;
+        const timeline = await invoke<ProjectTimeline>('get_project_timeline', { projectName });
+        if (cancelled) return;
+        // Native recording appends to the timeline. Display the latest take first.
+        const entries = [...timeline.entries].reverse();
+        previousClips.current = entries;
+        setClips(entries, false);
+        clearHistory();
+        setDrag(null);
+        setEditingId(null);
+        setError(null);
       } catch (err) {
+        if (cancelled) return;
         console.error('Failed to load clips:', err);
-        setClips([], false);
+        setError('Couldn’t load clips. Refresh the project to try again.');
       } finally {
-        setLoading(false);
-      }
-    };
-
-    loadClips();
-  }, [projectName, onClipsUpdate]);
-
-  // Mouse-based drag and drop handlers (fallback for WebKit drag-drop issues)
-  const handleMouseDown = (e: React.MouseEvent, clipId: string) => {
-    // Only left mouse button
-    if (e.button !== 0) return;
-    
-    // Prevent text selection during drag
-    e.preventDefault();
-    
-    updateActivity();
-    setDraggedClipId(clipId);
-    setDropIndicatorPosition(null);
-  };
-
-  const handleMouseMove = (e: React.MouseEvent, targetClipId: string, targetIndex: number) => {
-    // Prevent default to avoid text selection
-    e.preventDefault();
-    
-    if (draggedClipId === null || draggedClipId === targetClipId) {
-      return;
-    }
-
-    // Work with the visible clips array for drag feedback
-    const visibleClips = clips.filter(c => !c.deleted);
-    const draggedVisibleIdx = visibleClips.findIndex(c => c.id === draggedClipId);
-    
-    if (draggedVisibleIdx === -1) {
-      return;
-    }
-
-    // Calculate where to show the drop indicator
-    // If dragging down (draggedIdx < targetIdx), show indicator AFTER target
-    // If dragging up (draggedIdx > targetIdx), show indicator BEFORE target
-    const dropPosition = draggedVisibleIdx < targetIndex ? targetIndex : targetIndex;
-
-    // Update visual feedback
-    setDropIndicatorPosition(dropPosition);
-  };
-
-  const handleMouseUp = async () => {
-    if (draggedClipId === null) {
-      return;
-    }
-
-    // Store draggedClipId before clearing it
-    const draggedId = draggedClipId;
-    const dropPos = dropIndicatorPosition;
-    
-    // Clear drag state immediately to prevent duplicate handling
-    setDraggedClipId(null);
-    setDropIndicatorPosition(null);
-
-    // If we have a drop position, reorder to that position now
-    if (draggedId !== null && dropPos !== null && projectName) {
-      const draggedClip = clips.find(c => c.id === draggedId);
-      
-      if (draggedClip) {
-        // Remove dragged clip from array
-        const withoutDragged = clips.filter(c => c.id !== draggedId);
-        const visibleWithoutDragged = withoutDragged.filter(c => !c.deleted);
-        
-        // Insert at drop position in visible array
-        const targetVisibleIndex = Math.min(dropPos, visibleWithoutDragged.length);
-        
-        // Find the actual index in full array
-        let insertIndex = withoutDragged.length; // Default to end
-        let visibleCount = 0;
-        for (let i = 0; i < withoutDragged.length; i++) {
-          if (!withoutDragged[i].deleted) {
-            if (visibleCount === targetVisibleIndex) {
-              insertIndex = i;
-              break;
-            }
-            visibleCount++;
-          }
-        }
-        
-        // Insert at calculated position
-        const newClips = [...withoutDragged];
-        newClips.splice(insertIndex, 0, draggedClip);
-        
-        // Create undo checkpoint
-        setClips(newClips, true);
-        
-        await saveTimeline(newClips);
+        if (!cancelled) setLoading(false);
       }
     }
-  };
+    void loadClips();
+    return () => { cancelled = true; };
+  }, [projectName, refreshKey, clearHistory, setClips]);
 
-  // Label editing handlers
-  const handleLabelEdit = (clip: TimelineEntry) => {
+  // Serialize edits, including undo/redo. A new recording can arrive while the
+  // user edits a label. Never replace the timeline with a stale set of files.
+  useEffect(() => {
+    if (clips === previousClips.current) return;
+    previousClips.current = clips;
+    writes.current = writes.current.then(async () => {
+      const timeline = await invoke<ProjectTimeline>('get_project_timeline', { projectName });
+      const byId = new Map(timeline.entries.map(clip => [clip.id, clip]));
+      if (clips.length !== byId.size || clips.some(clip => byId.get(clip.id)?.filename !== clip.filename)) {
+        setError('The project changed. Refresh it before editing clips.');
+        return;
+      }
+      timeline.entries = [...clips].reverse();
+      await invoke('save_project_timeline', { projectName, timeline });
+      onClipsUpdate();
+      setError(null);
+    }).catch(err => {
+      console.error('Failed to save timeline:', err);
+      setError('Couldn’t save clip changes. Refresh the project to try again.');
+    });
+  }, [clips, projectName, onClipsUpdate]);
+
+  function moveClip(from: number, to: number) {
+    if (from === to || to < 0 || to >= visibleClips.length) return;
     updateActivity();
-    setEditingId(clip.id);
-    setEditLabel(clip.label || clip.filename);
-  };
+    if (debugDragDrop) console.debug('Reordering clip', { from, to });
+    const reordered = [...visibleClips];
+    const [moved] = reordered.splice(from, 1);
+    reordered.splice(to, 0, moved);
+    let index = 0;
+    setClips(clips.map(clip => clip.deleted ? clip : reordered[index++]));
+  }
 
-  const handleLabelSave = async (clip: TimelineEntry) => {
-    if (!projectName) return;
+  function finishDrag() {
+    if (drag) moveClip(drag.from, drag.to);
+    setDrag(null);
+  }
 
-    updateActivity();
-    const updatedClips = clips.map(c =>
-      c.id === clip.id ? { ...c, label: editLabel } : c
-    );
-
-    setClips(updatedClips); // Creates undo checkpoint
+  function saveLabel(clip: TimelineEntry) {
     setEditingId(null);
-
-    // Save to backend
-    await saveTimeline(updatedClips);
-  };
-
-  const handleLabelCancel = () => {
-    setEditingId(null);
-    setEditLabel('');
-  };
-
-  // Keyboard navigation handlers
-  const handleKeyDown = (e: React.KeyboardEvent, clip: TimelineEntry, visibleClips: TimelineEntry[]) => {
-    const currentIndex = visibleClips.findIndex(c => c.id === clip.id);
-    
-    if (debugAriaFocus) {
-      console.log('⌨️ [KEYBOARD]:', {
-        key: e.key,
-        metaKey: e.metaKey,
-        ctrlKey: e.ctrlKey,
-        currentClip: clip.label || clip.filename,
-        currentIndex,
-        totalVisible: visibleClips.length
-      });
-    }
-    
-    // Arrow key navigation
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      const nextIndex = Math.min(currentIndex + 1, visibleClips.length - 1);
-      const nextClip = visibleClips[nextIndex];
-      
-      if (debugAriaFocus) {
-        console.log('⌨️ [KEYBOARD] Navigate Down:', {
-          from: currentIndex,
-          to: nextIndex,
-          toClip: nextClip.label || nextClip.filename
-        });
-      }
-      
-      setFocusedClipId(nextClip.id);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      const prevIndex = Math.max(currentIndex - 1, 0);
-      const prevClip = visibleClips[prevIndex];
-      
-      if (debugAriaFocus) {
-        console.log('⌨️ [KEYBOARD] Navigate Up:', {
-          from: currentIndex,
-          to: prevIndex,
-          toClip: prevClip.label || prevClip.filename
-        });
-      }
-      
-      setFocusedClipId(prevClip.id);
-    }
-    // Ctrl+Arrow for reordering
-    else if ((e.metaKey || e.ctrlKey) && e.key === 'ArrowDown') {
-      e.preventDefault();
-      if (currentIndex < visibleClips.length - 1) {
-        if (debugAriaFocus) {
-          console.log('⌨️ [KEYBOARD] Move clip down:', clip.label || clip.filename);
-        }
-        moveClip(clip.id, 'down');
-      }
-    } else if ((e.metaKey || e.ctrlKey) && e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (currentIndex > 0) {
-        if (debugAriaFocus) {
-          console.log('⌨️ [KEYBOARD] Move clip up:', clip.label || clip.filename);
-        }
-        moveClip(clip.id, 'up');
-      }
-    }
-    // Enter to play clip
-    else if (e.key === 'Enter') {
-      e.preventDefault();
-      if (debugAriaFocus) {
-        console.log('⌨️ [KEYBOARD] Play clip:', clip.label || clip.filename);
-      }
-      handleOpen(clip);
-    }
-    // Space to select/focus
-    else if (e.key === ' ') {
-      e.preventDefault();
-      if (debugAriaFocus) {
-        console.log('⌨️ [KEYBOARD] Focus clip:', clip.label || clip.filename);
-      }
-      setFocusedClipId(clip.id);
-    }
-    // Delete key (only if not editing)
-    else if ((e.key === 'Delete' || e.key === 'Backspace') && editingId !== clip.id) {
-      e.preventDefault();
-      if (debugAriaFocus) {
-        console.log('⌨️ [KEYBOARD] Delete clip:', clip.label || clip.filename);
-      }
-      handleDelete(clip);
-    }
-  };
-
-  // Move clip up or down (keyboard reordering)
-  const moveClip = async (clipId: string, direction: 'up' | 'down') => {
+    const label = editLabel.trim();
+    if (label === clipName(clip)) return;
     updateActivity();
-    const clipIndex = clips.findIndex(c => c.id === clipId);
-    if (clipIndex === -1) return;
+    setClips(clips.map(item => item.id === clip.id ? { ...item, label } : item));
+  }
 
-    const newIndex = direction === 'up' ? clipIndex - 1 : clipIndex + 1;
-    if (newIndex < 0 || newIndex >= clips.length) return;
-
-    const newClips = [...clips];
-    const [movedClip] = newClips.splice(clipIndex, 1);
-    newClips.splice(newIndex, 0, movedClip);
-
-    setClips(newClips, true); // Create undo checkpoint
-    await saveTimeline(newClips);
-  };
-
-  // Delete clip handler (soft delete)
-  const handleDelete = async (clip: TimelineEntry) => {
-    if (!projectName || !confirm(`Delete ${clip.label || clip.filename}?`)) return;
-
+  function deleteClip(clip: TimelineEntry) {
+    if (!confirm(`Remove ${clipName(clip)} from this project? The file stays on disk.`)) return;
     updateActivity();
-    // Mark as deleted instead of removing from array
-    const updatedClips = clips.map(c =>
-      c.id === clip.id 
-        ? { ...c, deleted: true, deletedAt: new Date().toISOString() }
-        : c
-    );
+    setClips(clips.map(item => item.id === clip.id
+      ? { ...item, deleted: true, deletedAt: new Date().toISOString() }
+      : item));
+  }
 
-    // Filter out deleted clips for display, but keep in state for undo
-    const visibleClips = updatedClips.filter(c => !c.deleted);
-    
-    setClips(updatedClips); // Creates undo checkpoint with full data
-    onClipsUpdate?.(visibleClips.length);
-
-    // Save to backend (including soft-deleted clips)
-    await saveTimeline(updatedClips);
-  };
-
-  // Open clip in system player
-  const handleOpen = async (clip: TimelineEntry) => {
-    if (!projectName) return;
-
+  async function openClip(clip: TimelineEntry) {
     updateActivity();
     try {
-      // Construct full path to the clip file
-      const clipPath = `${outputFolder}/${projectName}/${clip.filename}`;
-      await invoke('open_file', { path: clipPath });
+      await invoke('open_file', { path: `${outputFolder}/${projectName}/${clip.filename}` });
     } catch (err) {
       console.error('Failed to open clip:', err);
+      setError(`Couldn’t open ${clipName(clip)}.`);
     }
-  };
-
-  // Format duration (milliseconds to MM:SS)
-  const formatDuration = (durationMs: number): string => {
-    if (!durationMs || isNaN(durationMs) || durationMs < 0) {
-      return "0:00";
-    }
-    const totalSeconds = Math.round(durationMs / 1000);
-    const mins = Math.floor(totalSeconds / 60);
-    const secs = totalSeconds % 60;
-    return `${mins}:${secs.toString().padStart(2, '0')}`;
-  };
-
-  // Format date
-  const formatDate = (recordedAt: string): string => {
-    const date = new Date(recordedAt);
-    return date.toLocaleString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true
-    });
-  };
-
-  if (!projectName) {
-    return (
-      <div className="clips-list empty">
-        <p className="empty-state">Select a project to view clips</p>
-      </div>
-    );
   }
 
-  if (loading) {
-    return (
-      <div className="clips-list loading">
-        <p>Loading clips...</p>
-      </div>
-    );
-  }
-
-  // Filter visible clips (not deleted)
-  const visibleClips = clips.filter(c => !c.deleted);
-
-  if (visibleClips.length === 0) {
-    return (
-      <div className="clips-list empty">
-        <p className="empty-state">No clips yet. Start recording!</p>
-      </div>
-    );
+  function onRowKeyDown(event: React.KeyboardEvent<HTMLLIElement>, clip: TimelineEntry, index: number) {
+    if (event.target !== event.currentTarget) return;
+    if (debugAriaFocus) console.debug('Clip keyboard navigation', { index, key: event.key });
+    const { key } = event;
+    if (key === 'ArrowDown' || key === 'ArrowUp') {
+      event.preventDefault();
+      const next = index + (key === 'ArrowDown' ? 1 : -1);
+      if (event.metaKey || event.ctrlKey) {
+        moveClip(index, next);
+      } else {
+        const row = key === 'ArrowDown' ? event.currentTarget.nextElementSibling : event.currentTarget.previousElementSibling;
+        if (row instanceof HTMLElement) row.focus();
+      }
+    } else if (key === 'Enter') {
+      event.preventDefault();
+      void openClip(clip);
+    } else if (key === ' ') {
+      event.preventDefault();
+      event.currentTarget.focus();
+    } else if (key === 'Delete' || key === 'Backspace') {
+      event.preventDefault();
+      deleteClip(clip);
+    }
   }
 
   return (
-    <div className="clips-list" role="region" aria-label="Video clips timeline">
-      <div className="clips-header">
-        <span className="clips-count" aria-live="polite">
-          {visibleClips.length} clip{visibleClips.length !== 1 ? 's' : ''}
-        </span>
-        <div className="undo-redo-controls" role="group" aria-label="Undo and redo controls">
-          <button
-            className="undo-redo-btn"
-            onClick={() => { updateActivity(); undo(); }}
-            disabled={!canUndo}
-            title="Undo (⌘Z)"
-            aria-label="Undo last action"
-            aria-keyshortcuts="Meta+Z"
-          >
-            ↶
-          </button>
-          <button
-            className="undo-redo-btn"
-            onClick={() => { updateActivity(); redo(); }}
-            disabled={!canRedo}
-            title="Redo (⌘Y)"
-            aria-label="Redo last action"
-            aria-keyshortcuts="Meta+Y"
-          >
-            ↷
-          </button>
-        </div>
-      </div>
-      <div 
-        className="clips-container" 
-        role="list" 
-        aria-label="Timeline clips"
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseUp}
-      >
-        <div id="clips-instructions" className="sr-only">
-          Use arrow keys to navigate, Command+Arrow to reorder, Enter to play, Delete to remove
-        </div>
-        {visibleClips.map((clip, index) => (
-          <div 
-            key={clip.id} 
-            className="clip-wrapper"
-            onMouseMove={(e) => handleMouseMove(e, clip.id, index)}
-            onMouseUp={handleMouseUp}
-          >
-            {/* Drop indicator - show BEFORE this clip if drop position matches */}
-            {dropIndicatorPosition === index && (
-              <div className="drop-indicator" aria-hidden="true">
-                <div className="drop-indicator-line"></div>
-              </div>
-            )}
-            
-            <div
-              role="listitem"
-              tabIndex={0}
-              aria-label={`Clip ${index + 1}: ${clip.label || clip.filename}, duration ${formatDuration(clip.durationMs)}`}
-              aria-describedby="clips-instructions"
-              className={`clip-row ${draggedClipId === clip.id ? 'dragging' : ''} ${focusedClipId === clip.id ? 'focused' : ''}`}
-              onMouseDown={(e) => handleMouseDown(e, clip.id)}
-              onKeyDown={(e) => handleKeyDown(e, clip, visibleClips)}
-              onFocus={() => {
-                if (debugAriaFocus) {
-                  console.log('👁️ [FOCUS] Clip focused:', {
-                    clipId: clip.id,
-                    clipLabel: clip.label || clip.filename,
-                    index,
-                    totalVisible: visibleClips.length
-                  });
-                }
-                setFocusedClipId(clip.id);
-              }}
+    <section className="clips-list" aria-label="Clips">
+      {error && <p className="clips-error" role="alert">{error}</p>}
+      {(visibleClips.length > 0 || canUndo || canRedo) && (
+        <div className="clips-header">
+          <span className="clips-count" aria-live="polite">
+            {visibleClips.length} {visibleClips.length === 1 ? 'clip' : 'clips'}{duration && ' · ' + duration}
+          </span>
+          <div className="clip-actions" role="group" aria-label="Clip history">
+            <button
+              type="button" className="clip-button" onClick={() => { updateActivity(); undo(); }}
+              disabled={!canUndo} title="Undo" aria-label="Undo clip change" aria-keyshortcuts="Meta+Z Control+Z"
             >
-            {/* Drag handle */}
-            <div className="clip-drag-handle" title="Drag to reorder">
-              <span>⋮⋮</span>
-            </div>
-
-            {/* Thumbnail */}
-            <div className="clip-thumbnail">
-              {clip.thumbnail ? (
-                <img
-                  src={`${outputFolder}/${projectName}/${clip.thumbnail}`}
-                  alt={clip.label || clip.filename}
-                />
-              ) : (
-                <div className="clip-thumbnail-placeholder">
-                  <span>🎬</span>
-                </div>
-              )}
-            </div>
-
-            {/* Details */}
-            <div className="clip-details">
-              {editingId === clip.id ? (
-                <input
-                  type="text"
-                  className="clip-label-input"
-                  value={editLabel}
-                  onChange={(e) => setEditLabel(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleLabelSave(clip);
-                    if (e.key === 'Escape') handleLabelCancel();
-                  }}
-                  onBlur={() => handleLabelSave(clip)}
-                  autoFocus
-                />
-              ) : (
-                <div className="clip-label" onClick={() => handleLabelEdit(clip)}>
-                  {clip.label || clip.filename}
-                </div>
-              )}
-              <div className="clip-metadata">
-                <span className="clip-duration">{formatDuration(clip.durationMs)}</span>
-                <span className="clip-separator">•</span>
-                <span className="clip-resolution">{clip.resolution.width}×{clip.resolution.height}</span>
-                <span className="clip-separator">•</span>
-                <span className="clip-aspect">{clip.aspectRatio}</span>
-                <span className="clip-separator">•</span>
-                <span className="clip-time">{formatDate(clip.recordedAt)}</span>
-                {clip.micEnabled && (
-                  <>
-                    <span className="clip-separator">•</span>
-                    <span className="clip-audio" title="Has microphone audio">🎤</span>
-                  </>
-                )}
-              </div>
-            </div>
-
-            {/* Actions */}
-            <div className="clip-actions">
-              <button
-                className="clip-action-btn"
-                onClick={() => handleOpen(clip)}
-                title="Open in system player"
-              >
-                ▶️
-              </button>
-              <button
-                className="clip-action-btn delete"
-                onClick={() => handleDelete(clip)}
-                title="Delete clip"
-              >
-                🗑️
-              </button>
-            </div>
+              <Undo2 size={16} aria-hidden="true" />
+            </button>
+            <button
+              type="button" className="clip-button" onClick={() => { updateActivity(); redo(); }}
+              disabled={!canRedo} title="Redo" aria-label="Redo clip change" aria-keyshortcuts="Meta+Y Control+Y"
+            >
+              <Redo2 size={16} aria-hidden="true" />
+            </button>
           </div>
-          
-          {/* Drop indicator - show AFTER this clip if it's the last position */}
-          {dropIndicatorPosition === index + 1 && (
-            <div className="drop-indicator" aria-hidden="true">
-              <div className="drop-indicator-line"></div>
-            </div>
-          )}
         </div>
-        ))}
-      </div>
-    </div>
+      )}
+      {loading ? (
+        <div className="clips-empty" role="status">Loading clips…</div>
+      ) : visibleClips.length === 0 ? (
+        !error && (
+          <div className="clips-empty" role="status">
+            <Film size={36} strokeWidth={1.4} aria-hidden="true" />
+            <strong>No clips yet</strong>
+            <p>Hold the shutter here or on your paired iPhone to record.</p>
+          </div>
+        )
+      ) : (
+        <>
+          <p id="clips-instructions" className="clips-instructions">
+            Use the arrow keys to navigate, Command or Control and an arrow to reorder, Enter to play, and Delete to remove.
+          </p>
+          <ol className="clips-container" role="list" aria-label="Project clips" onMouseUp={finishDrag} onMouseLeave={finishDrag}>
+            {visibleClips.map((clip, index) => {
+              const name = clipName(clip);
+              const drop = drag?.to === index && drag.from !== index
+                ? drag.from < index ? 'drop-after' : 'drop-before'
+                : '';
+              return (
+                <li
+                  key={clip.id}
+                  className={`clip-row ${drag?.from === index ? 'dragging' : ''} ${drop}`}
+                  tabIndex={0}
+                  aria-label={`Clip ${index + 1}, ${name}`}
+                  aria-describedby="clips-instructions"
+                  onKeyDown={event => onRowKeyDown(event, clip, index)}
+                  onMouseDown={event => {
+                    if (event.button !== 0 || (event.target as Element).closest('input, button')) return;
+                    event.preventDefault();
+                    event.currentTarget.focus();
+                    updateActivity();
+                    setDrag({ from: index, to: index });
+                  }}
+                  onMouseEnter={() => {
+                    if (drag) setDrag({ ...drag, to: index });
+                  }}
+                >
+                  <GripVertical className="clip-grip" size={15} aria-hidden="true" />
+                  <div className="clip-thumbnail" aria-hidden="true">
+                    <ClipThumbnail projectName={projectName} filename={clip.filename} />
+                  </div>
+                  <div className="clip-details">
+                    {editingId === clip.id ? (
+                      <input
+                        type="text"
+                        className="clip-label-input"
+                        aria-label="Clip name"
+                        value={editLabel}
+                        onChange={event => setEditLabel(event.target.value)}
+                        onKeyDown={event => {
+                          event.stopPropagation();
+                          if (event.key === 'Enter') event.currentTarget.blur();
+                          if (event.key === 'Escape') setEditingId(null);
+                        }}
+                        onBlur={() => saveLabel(clip)}
+                        autoFocus
+                      />
+                    ) : (
+                      <button
+                        type="button" className="clip-label"
+                        title={`Rename ${name}`} aria-label={`Rename ${name}`}
+                        onClick={() => {
+                          updateActivity();
+                          setEditingId(clip.id);
+                          setEditLabel(name);
+                        }}
+                      >
+                        {name}
+                      </button>
+                    )}
+                    <ClipMetadata clip={clip} />
+                  </div>
+                  <div className="clip-actions">
+                    <button
+                      type="button" className="clip-button" onClick={() => openClip(clip)}
+                      title="Open in system player" aria-label={`Play ${name}`}
+                    >
+                      <Play size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button" className="clip-button clip-delete" onClick={() => deleteClip(clip)}
+                      title="Remove clip" aria-label={`Remove ${name}`}
+                    >
+                      <Trash2 size={16} aria-hidden="true" />
+                    </button>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </>
+      )}
+    </section>
   );
 }

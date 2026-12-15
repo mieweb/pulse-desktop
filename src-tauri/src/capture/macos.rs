@@ -1,7 +1,7 @@
 // macOS-specific capture implementation using native ScreenCaptureKit
 
 use crate::state::SelectedFrame;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use screen_capture::{Recorder, RecordingConfig};
 use log::{debug, info};
@@ -35,6 +35,19 @@ impl ScreenCapturer {
         }
     }
     
+    pub fn matches_configuration(
+        &self,
+        directory: &Path,
+        mic_enabled: bool,
+        audio_device_id: Option<&str>,
+        region: Option<SelectedFrame>,
+    ) -> bool {
+        self.output_folder == directory
+            && self.mic_enabled == mic_enabled
+            && self.audio_device_id.as_deref() == audio_device_id
+            && self.prepared_region == region
+    }
+
     /// Pre-initialize the recorder (slow, ~2-3 seconds) so it's ready to start instantly
     pub async fn pre_initialize(&mut self, region: Option<SelectedFrame>) -> Result<(), String> {
         info!("🚀 Pre-initializing ScreenCaptureKit (this takes 2-3 seconds)...");
@@ -193,6 +206,45 @@ impl ScreenCapturer {
             recorder.duration()
         } else {
             0.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuse_requires_the_same_project_audio_and_display_frame() {
+        let folder = Path::new("Movies/Project A");
+        let mic = Some("external");
+        let frame = SelectedFrame {
+            display_id: 1,
+            x: 10,
+            y: 20,
+            width: 360,
+            height: 640,
+        };
+        let mut capturer = ScreenCapturer::new(folder.to_owned(), true, mic.map(str::to_owned));
+        capturer.prepared_region = Some(frame);
+        assert!(capturer.matches_configuration(folder, true, mic, Some(frame)));
+        assert!(!capturer.matches_configuration(
+            Path::new("Movies/Project B"),
+            true,
+            mic,
+            Some(frame)
+        ));
+        assert!(!capturer.matches_configuration(folder, false, mic, Some(frame)));
+        assert!(!capturer.matches_configuration(folder, true, None, Some(frame)));
+        assert!(!capturer.matches_configuration(folder, true, mic, None));
+        for changed in [
+            SelectedFrame {
+                display_id: 2,
+                ..frame
+            },
+            SelectedFrame { x: 100, ..frame },
+        ] {
+            assert!(!capturer.matches_configuration(folder, true, mic, Some(changed)));
         }
     }
 }

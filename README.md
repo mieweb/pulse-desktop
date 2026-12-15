@@ -1,7 +1,7 @@
 # Pulse Desktop
 
-Pulse Desktop captures a Mac display or a selected region as H.264 MP4. Choose a project, hold
-`Cmd+Shift+R` to record, and release to save the clip in `~/Movies/PushToHold/<project>`.
+Pulse Desktop captures a Mac display or a selected region as H.264 MP4. Choose a project and hold
+the red shutter or `Cmd+Shift+R`. Release to save the clip in `~/Movies/PushToHold/<project>`.
 The iPhone remote proof of concept works with the companion build of [Pulse Cam](https://github.com/mieweb/pulse).
 The Windows capture backend is still a stub.
 
@@ -27,25 +27,46 @@ To exercise native capture on a logged-in Mac with an awake display, run
 This check uses Xcode, Python 3, FFmpeg and ffprobe. It records a generated color pattern, decodes
 the resulting MP4, and checks the off-center crop, frame proportions and duration of a static take.
 
+## Record on the Mac
+
+Choose **New project** or select an existing project in the sidebar. The capture bar shows the
+current frame and microphone. Open **Full screen** to select a portrait, landscape or freeform area.
+Drag within an existing frame to move it, draw a new one to resize, or press Escape to cancel.
+The size shown is in display points. The saved file uses the display's pixel scale.
+Use **Mic on** or **Mic off** to toggle audio and the adjacent arrow to select an input.
+
+If capture needs permission, open the capture area control and choose **Check screen recording access**.
+In macOS **System Settings → Privacy & Security → Screen & System Audio Recording**, allow Pulse Desktop
+and reopen the app. Older macOS versions call this **Screen Recording**. Check the frame again after
+reopening. A development process and the app launched from Finder can have different permissions.
+
 ## Capture from an iPhone
 
-1. Open a desktop project. Move the main window onto the display you want to record, then choose
-   **Choose 9:16 frame**. Drag to frame the content. The packaged app opens the selector from its
-   bundled files and converts the rectangle from display points into Retina pixels.
-2. Use **Check screen recording access** to request permission. If macOS directs you to System
-   Settings, enable Pulse Desktop under **Privacy & Security → Screen & System Audio Recording**
-   (called **Screen Recording** on earlier releases), then quit and reopen the app.
-3. Select the physical Wi-Fi or Ethernet interface, show its pairing code, and scan the QR on the
-   iPhone. Approve the phone on the Mac. Keep both devices on the same directly connected subnet.
-4. Hold the phone's shutter to record, then release to finish a take. The Mac requests microphone
-   access when a take uses its microphone. For a silent desktop take, turn the microphone off.
-   Reposition the frame between takes. The recorder excludes its own app windows.
+1. Open a project, move the Mac window to the display you want to capture and choose **Pair iPhone**.
+   Use **Choose 9:16 frame** to draw the capture area.
+2. Select the Wi-Fi or Ethernet interface and choose **Show QR code**. This opens the local listener.
+   Scan the code with iPhone Camera and approve the request on the Mac. Both devices need to be on
+   the same directly connected subnet.
+3. Hold the shutter in Pulse Cam and release to finish a take. The Mac microphone setting applies
+   unless you choose iPhone narration in Pulse Cam. The recorder excludes Pulse's own windows.
+4. Use **Stop take** on the Mac if needed. Open **iPhone paired** to reframe or disconnect.
+   Closing the sheet keeps the session active. Disconnecting restores the Mac shutter and shortcut.
 
-### Timeline Features
-- **Drag-drop reordering** - Click and hold any clip, drag to new position (blue pulsing line shows where it will drop)
-- **Keyboard navigation** - Use arrow keys to navigate, Cmd+Arrow to reorder
-- **Edit labels** - Click on any clip filename to rename
-- **Undo/Redo** - Cmd+Z / Cmd+Shift+Z for timeline changes
+## Review clips
+
+The sidebar and clip list show thumbnails, counts and total duration. Use the play button to open a
+clip in the system player. Select a clip name to edit its label. Removing a clip hides it from the
+project and leaves the source file in place. Drag to reorder, or focus a row and use the arrow keys
+with Command. Undo with `Cmd+Z` and redo with `Cmd+Shift+Z`. History belongs to the open timeline
+and resets when the timeline reloads. The Mac still stores local media and `timeline.json`. It does
+not yet open or synchronize the phone's editable `.pulse` document.
+
+## App artwork
+
+The macOS icon in `src-tauri/icons/icon.icns` uses the iPhone app's `assets/expo.icon` layers,
+compiled with Xcode for macOS. The Windows and PNG variants use Pulse Cam's mobile PNG artwork.
+When the phone artwork changes, regenerate the desktop icons from the same sources, then check the
+packaged app icon in Finder and the Dock.
 
 ## Development
 

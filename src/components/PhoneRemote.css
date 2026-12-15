@@ -1,13 +1,9 @@
-.phone-remote {
-  box-sizing: border-box;
-  width: min(100%, 60rem);
-  border: 1px solid #8886;
-  border-radius: 0.75rem;
-  padding: 0.85rem 1rem;
+.pairing-code {
+  display: block;
+  width: min(248px, 44vh);
+  aspect-ratio: 1;
+  align-self: center;
+  border-radius: 12px;
+  background: white;
 }
-.phone-remote h2 { margin: 0 0 0.6rem; font-size: 1.125rem; }
-.remote-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem; }
-.phone-remote img { display: block; margin: 0.75rem auto; image-rendering: pixelated; }
-.phone-remote p { margin: 0.45rem 0; }
-.phone-remote small { margin-right: 1rem; }
-.remote-permission { font-size: 0.8rem; }
+.phone-frame { justify-content: flex-start; padding: 13px; background: var(--fill); border-radius: 12px; }

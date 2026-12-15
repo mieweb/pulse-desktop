@@ -13,9 +13,11 @@
     "macOSPrivateApi": true,
     "windows": [
       {
-        "title": "pulse-desktop",
-        "width": 800,
-        "height": 600
+        "title": "Pulse",
+        "width": 968,
+        "height": 660,
+        "minWidth": 740,
+        "minHeight": 500
       }
     ],
     "security": {

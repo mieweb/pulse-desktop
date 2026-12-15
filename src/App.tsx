@@ -1,311 +1,120 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useEffect, useState } from 'react';
+import { FolderOpen, Smartphone, X } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useRecording } from './hooks/useRecording';
 import { useSettings } from './hooks/useSettings';
-
+import { useProjects } from './hooks/useProjects';
+import { isMac, useCapture } from './hooks/useCapture';
 import { SettingsPanel } from './components/SettingsPanel';
 import { PhoneRemote } from './components/PhoneRemote';
 import { RegionOverlay } from './components/RegionOverlay';
 import { ProjectPanel } from './components/ProjectPanel';
 import { ProjectNameModal } from './components/ProjectNameModal';
-import { StatusIndicator } from './components/StatusIndicator';
+import ClipsList from './components/ClipsList';
 import DebugControls from './components/DebugControls';
-import { useProjects } from './hooks/useProjects';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
-import type { CaptureRegion, ClipSavedEvent } from './types';
+import type { CaptureRegion } from './types';
 import './App.css';
 
-function App() {
-  const recordingState = useRecording();
-  const { settings, updateSettings } = useSettings();
-  const { 
-    projects, 
-    currentProject, 
-    loading: projectsLoading,
-    error: projectsError,
-    refreshProjects, 
-    createProject, 
-    setCurrentProject,
-    reconcileProjectTimeline
-  } = useProjects();
+const params = new URLSearchParams(window.location.search);
+const selector = params.get('mode') === 'region-selector';
+if (selector) document.documentElement.classList.add('region-selector-mode');
 
-  // Debug flags
+function RegionSelector() {
+  const ratio = params.get('aspectRatio');
+  const [error, setError] = useState('');
+  const close = () => invoke('close_region_selector').catch(err => setError(String(err)));
+  const choose = async (region: CaptureRegion) => {
+    try {
+      await invoke('set_capture_region', { ...region });
+      await close();
+    } catch (err) { setError(String(err)); }
+  };
+  return (
+    <>
+      <RegionOverlay isVisible aspectRatio={ratio === '16:9' || ratio === '9:16' ? ratio : 'none'}
+        onRegionSelected={choose} onCancel={close} />
+      {error && <p className="region-error" role="alert">{error}</p>}
+    </>
+  );
+}
+
+function Workspace() {
+  const recording = useRecording();
+  const capture = useCapture();
+  const library = useProjects();
+  const { currentProject } = library;
+  const { settings, updateSettings } = useSettings();
   const [debugDragDrop, setDebugDragDrop] = useState(false);
   const [debugAriaFocus, setDebugAriaFocus] = useState(false);
+  const [sheet, setSheet] = useState<'new' | 'pair' | null>(null);
+  const [dark, setDark] = useState(() => {
+    const choice = localStorage.getItem('pulse.appearance');
+    return choice ? choice === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+  });
+  const locked = recording.status === 'recording' || recording.status === 'saving' || capture.phase === 'recording';
+  const error = recording.error || library.error || capture.error;
+  const pairLabel = capture.phase === 'approval' ? 'Review iPhone' :
+    capture.phase === 'inviting' ? 'Pairing…' : capture.remoteActive ? 'iPhone paired' : 'Pair iPhone';
 
-  // Project name modal state
-  const [showProjectModal, setShowProjectModal] = useState(false);
-  const [projectModalError, setProjectModalError] = useState<string | undefined>();
-
-  // Calculate current project's clip count
-  const currentClipCount = useMemo(() => {
-    if (!currentProject) return 0;
-    const project = projects.find(p => p.name === currentProject);
-    return project?.videoCount || 0;
-  }, [currentProject, projects]);
-
-  const [isRegionSelectorMode, setIsRegionSelectorMode] = useState(false);
-  const [regionSelectorConfig, setRegionSelectorConfig] = useState<{
-    aspectRatio: string;
-    scaleToPreset: boolean;
-  }>({ aspectRatio: 'none', scaleToPreset: false });
-
-  // Listen for clip saved events to refresh project data
   useEffect(() => {
-    const unsubscribe = listen<ClipSavedEvent>('clip-saved', async () => {
-      // Refresh projects when a clip is saved to update video counts
-      await refreshProjects();
-    });
-
-    return () => {
-      unsubscribe.then((fn: () => void) => fn());
-    };
-  }, [refreshProjects]);
-
-  // Listen for project-required event (when recording starts without a project)
-  useEffect(() => {
-    const unsubscribe = listen('project-required', () => {
-      console.log('Project required event received - showing modal');
-      setShowProjectModal(true);
-      setProjectModalError(undefined);
-    });
-
-    return () => {
-      unsubscribe.then((fn: () => void) => fn());
-    };
+    const unsubscribe = listen('project-required', () => setSheet('new'));
+    return () => { void unsubscribe.then(fn => fn()); };
   }, []);
 
-  // Handle project creation from modal
-  const handleProjectSubmit = async (projectName: string) => {
+  const showFolder = async () => {
     try {
-      setProjectModalError(undefined);
-      await createProject(projectName);
-      await setCurrentProject(projectName);
-      setShowProjectModal(false);
-      console.log('Project created and set:', projectName);
-    } catch (err) {
-      console.error('Failed to create project:', err);
-      setProjectModalError(err as string);
-    }
+      const folder = await invoke<string>('get_output_folder');
+      await invoke('open_folder', { path: currentProject ? folder + '/' + currentProject : folder });
+    } catch (err) { recording.setError(String(err)); }
   };
-
-  const handleProjectCancel = () => {
-    setShowProjectModal(false);
-    setProjectModalError(undefined);
-  };
-
-  // Check if this is the region selector window
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const mode = params.get('mode');
-    
-    if (mode === 'region-selector') {
-      setIsRegionSelectorMode(true);
-      setRegionSelectorConfig({
-        aspectRatio: params.get('aspectRatio') || 'none',
-        scaleToPreset: params.get('scaleToPreset') === 'true',
-      });
-      
-      // Set body class for region selector styling
-      document.body.classList.add('region-selector-mode');
-      document.body.style.background = 'transparent';
-      document.documentElement.style.background = 'transparent';
-      document.body.style.margin = '0';
-      document.body.style.padding = '0';
-      document.body.style.overflow = 'hidden';
-    }
-  }, []);
-
-  const handleOpenFolder = async () => {
-    if (recordingState.currentClipPath) {
-      try {
-        // Extract folder path from file path
-        const folderPath = recordingState.currentClipPath.substring(
-          0,
-          recordingState.currentClipPath.lastIndexOf('/')
-        );
-        await invoke('open_folder', { path: folderPath });
-      } catch (error) {
-        console.error('Failed to open folder:', error);
-      }
-    }
-  };
-
-  const handleOpenVideo = async () => {
-    if (recordingState.currentClipPath) {
-      try {
-        await invoke('open_file', { path: recordingState.currentClipPath });
-      } catch (error) {
-        console.error('Failed to open video:', error);
-      }
-    }
-  };
-
-  const handleRegionSelected = async (region: CaptureRegion) => {
-    console.log('handleRegionSelected called with:', region);
-    console.log('isRegionSelectorMode:', isRegionSelectorMode);
-    
-    try {
-      await invoke('set_capture_region', {
-        x: region.x,
-        y: region.y,
-        width: region.width,
-        height: region.height,
-      });
-      
-      if (isRegionSelectorMode) {
-        console.log('Closing region selector window...');
-        await invoke('close_region_selector');
-        console.log('Window close command sent');
-      }
-      
-      console.log('Region set:', region);
-    } catch (error) {
-      console.error('Failed to set capture region:', error);
-    }
-  };
-
-  const handleRegionCancel = async () => {
-    console.log('handleRegionCancel called');
-    console.log('isRegionSelectorMode:', isRegionSelectorMode);
-    
-    if (isRegionSelectorMode) {
-      // Close the region selector window and clear region
-      try {
-        // Cancel closes the picker and preserves the previously selected frame.
-        await invoke('close_region_selector');
-        console.log('Cancel window close command sent');
-      } catch (error) {
-        console.error('Failed to cancel region selection:', error);
-      }
-    } else {
-      // If user cancels, clear any existing region and return to full screen
-      if (settings.captureMode === 'region') {
-        updateSettings({ captureMode: 'full' });
-        try {
-          await invoke('clear_capture_region');
-        } catch (error) {
-          console.error('Failed to clear capture region:', error);
-        }
-      }
-    }
-  };
-
-  const handleCaptureModeChange = async (mode: 'full' | 'region') => {
-    updateSettings({ captureMode: mode });
-    
-    if (mode === 'region') {
-      // Open region selection as a new window covering the entire screen
-      try {
-        await invoke('open_region_selector', {
-          aspectRatio: settings.aspectRatio,
-          scaleToPreset: settings.scaleToPreset,
-        });
-      } catch (error) {
-        console.error('Failed to open region selector:', error);
-      }
-    } else {
-      // Clear region when switching to full screen
-      try {
-        await invoke('clear_capture_region');
-      } catch (error) {
-        console.error('Failed to clear capture region:', error);
-      }
-    }
-  };
-
-  // If this is the region selector window, only show the overlay
-  if (isRegionSelectorMode) {
-    return (
-      <RegionOverlay
-        isVisible={true}
-        aspectRatio={regionSelectorConfig.aspectRatio as any}
-        scaleToPreset={regionSelectorConfig.scaleToPreset}
-        onRegionSelected={handleRegionSelected}
-        onCancel={handleRegionCancel}
-      />
-    );
-  }
+  const onNewProject = () => setSheet('new');
+  const onPair = () => setSheet('pair');
 
   return (
-    <main className="container">
-      {/* Project Name Modal */}
-      <ProjectNameModal
-        isVisible={showProjectModal}
-        onSubmit={handleProjectSubmit}
-        onCancel={handleProjectCancel}
-        error={projectModalError}
-      />
-
-      <header className="app-header">
-        <h1>🎬 Pulse Desktop</h1>
-        <StatusIndicator />
-      </header>
-
-      {navigator.platform.toLowerCase().includes('mac') && <PhoneRemote />}
-
-      <div className="main-controls">
-        <ProjectPanel 
-          projects={projects}
-          currentProject={currentProject}
-          loading={projectsLoading}
-          error={projectsError}
-          onCreateProject={createProject}
-          onSetCurrentProject={setCurrentProject}
-          onReconcileTimeline={reconcileProjectTimeline}
-          onRefreshProjects={refreshProjects}
-          clipCount={currentClipCount}
-          outputFolder={settings.outputFolder}
-          debugDragDrop={debugDragDrop}
-          debugAriaFocus={debugAriaFocus}
-        />
-
-        <SettingsPanel
-          settings={settings}
-          onSettingsChange={updateSettings}
-          onCaptureModeChange={handleCaptureModeChange}
-        />
-      </div>
-
-      {/* Debug Controls */}
-      <DebugControls
-        dragDropEnabled={debugDragDrop}
-        ariaFocusEnabled={debugAriaFocus}
-        onDragDropChange={setDebugDragDrop}
-        onAriaFocusChange={setDebugAriaFocus}
-      />
-
-      {recordingState.error && (
-        <div className="error-message" role="alert" aria-live="assertive">
-          <strong>Error:</strong> {recordingState.error}
-        </div>
-      )}
-
-      {recordingState.currentClipPath && (
-        <div className="success-message" role="status" aria-live="polite">
-          <div className="success-content">
-            <span>✅ Saved: {recordingState.currentClipPath.split('/').pop()}</span>
-            <div className="success-actions">
-              <button
-                onClick={handleOpenVideo}
-                className="action-button"
-                aria-label="Open video file"
-              >
-                ▶️ Play Video
-              </button>
-              <button
-                onClick={handleOpenFolder}
-                className="action-button"
-                aria-label="Open containing folder"
-              >
-                📁 Open Folder
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+    <main className="workspace" data-theme={dark ? 'dark' : 'light'}>
+      <ProjectPanel projects={library.projects} currentProject={currentProject} loading={library.loading}
+        dark={dark} onToggleTheme={() => {
+          setDark(!dark);
+          localStorage.setItem('pulse.appearance', dark ? 'light' : 'dark');
+        }}
+        locked={locked || library.loading} onNewProject={onNewProject}
+        onSelect={name => { if (name !== currentProject) void library.select(name); }}
+        onRefresh={library.refresh} />
+      <section className="project-workspace" aria-label="Current project">
+        <header className="project-header">
+          <h2 title={currentProject ?? undefined}>{currentProject || 'Clips'}</h2>
+          <button className="circle" title="Open project folder" aria-label="Open project folder" onClick={showFolder}>
+            <FolderOpen size={17} />
+          </button>
+          {isMac && <button className="pair-button" onClick={onPair}
+            disabled={!capture.remoteActive && (locked || !currentProject)}>
+            <Smartphone size={16} />{pairLabel}
+          </button>}
+        </header>
+        {error && <div role="alert" className="notice">
+          <span>{error}</span>
+          {recording.error && <button className="circle" aria-label="Dismiss" onClick={() => recording.setError('')}>
+            <X size={15} />
+          </button>}
+        </div>}
+        <ClipsList projectName={currentProject} outputFolder={settings.outputFolder}
+          debugDragDrop={debugDragDrop} debugAriaFocus={debugAriaFocus}
+          refreshKey={library.refreshKey} onClipsUpdate={library.updateSummaries} onNewProject={onNewProject} />
+        <SettingsPanel settings={settings} onSettingsChange={updateSettings} capture={capture}
+          status={recording.status} locked={locked} hasProject={!!currentProject}
+          onPair={onPair} onError={recording.setError} />
+      </section>
+      {sheet === 'new' && <ProjectNameModal onCancel={() => setSheet(null)}
+        onSubmit={name => library.select(name, true)} />}
+      {sheet === 'pair' && <PhoneRemote capture={capture} onClose={() => setSheet(null)} />}
+      {import.meta.env.DEV && <DebugControls dragDropEnabled={debugDragDrop} ariaFocusEnabled={debugAriaFocus}
+        onDragDropChange={setDebugDragDrop} onAriaFocusChange={setDebugAriaFocus} />}
     </main>
   );
 }
 
-export default App;
+// The selector is a separate webview. It must never auto-select a project or run a second recorder UI.
+export default function App() {
+  return selector ? <RegionSelector /> : <Workspace />;
+}

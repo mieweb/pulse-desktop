@@ -1,6 +1,8 @@
 mod commands;
 #[cfg(target_os = "macos")]
 mod remote;
+#[cfg(target_os = "macos")]
+mod thumbnails;
 mod events;
 mod state;
 mod capture;
@@ -33,6 +35,8 @@ pub fn run() {
             remote::remote_close,
             #[cfg(target_os = "macos")]
             remote::remote_stop_take,
+            #[cfg(target_os = "macos")]
+            thumbnails::clip_thumbnail,
             commands::set_output_folder,
             commands::set_mic_enabled,
             commands::get_audio_devices,

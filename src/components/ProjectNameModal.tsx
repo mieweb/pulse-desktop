@@ -1,120 +1,41 @@
-import { useState, useEffect, useRef } from 'react';
-import './ProjectNameModal.css';
+import { useState } from 'react';
+import { Sheet } from './Sheet';
 
 interface ProjectNameModalProps {
-  isVisible: boolean;
-  onSubmit: (projectName: string) => void;
+  onSubmit: (name: string) => Promise<void>;
   onCancel: () => void;
-  error?: string;
 }
 
-export function ProjectNameModal({ 
-  isVisible, 
-  onSubmit, 
-  onCancel,
-  error 
-}: ProjectNameModalProps) {
-  const [projectName, setProjectName] = useState('');
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  // Focus input when modal becomes visible
-  useEffect(() => {
-    if (isVisible && inputRef.current) {
-      inputRef.current.focus();
-    }
-  }, [isVisible]);
-
-  // Reset project name when modal opens
-  useEffect(() => {
-    if (isVisible) {
-      setProjectName('');
-    }
-  }, [isVisible]);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = projectName.trim();
-    if (trimmed) {
-      onSubmit(trimmed);
-    }
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      onCancel();
-    }
-  };
-
-  if (!isVisible) return null;
+export function ProjectNameModal({ onSubmit, onCancel }: ProjectNameModalProps) {
+  const [name, setName] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const cancel = () => { if (!saving) onCancel(); };
 
   return (
-    <div 
-      className="modal-overlay" 
-      onClick={onCancel}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="modal-title"
-    >
-      <div 
-        className="modal-content" 
-        onClick={(e) => e.stopPropagation()}
-        onKeyDown={handleKeyDown}
-      >
-        <div className="modal-header">
-          <h2 id="modal-title">Create Project</h2>
-          <button
-            className="modal-close"
-            onClick={onCancel}
-            aria-label="Close dialog"
-            type="button"
-          >
-            ✕
-          </button>
-        </div>
-
-        <form onSubmit={handleSubmit}>
-          <div className="modal-body">
-            <p className="modal-message">
-              Please name your project to start recording:
-            </p>
-            
-            <input
-              ref={inputRef}
-              type="text"
-              value={projectName}
-              onChange={(e) => setProjectName(e.target.value)}
-              placeholder="Enter project name..."
-              className="modal-input"
-              maxLength={50}
-              aria-label="Project name"
-              aria-required="true"
-            />
-
-            {error && (
-              <div className="modal-error" role="alert">
-                {error}
-              </div>
-            )}
-          </div>
-
-          <div className="modal-footer">
-            <button
-              type="button"
-              onClick={onCancel}
-              className="modal-btn modal-btn-cancel"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={!projectName.trim()}
-              className="modal-btn modal-btn-submit"
-            >
-              Create & Record
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+    <Sheet title="New project" onClose={cancel}>
+      <form onSubmit={async (event) => {
+        event.preventDefault();
+        if (!name.trim() || saving) return;
+        setSaving(true);
+        try {
+          await onSubmit(name.trim());
+          onCancel();
+        } catch (err) {
+          setError(String(err));
+          setSaving(false);
+        }
+      }}>
+        <label>Project name
+          <input data-initial-focus value={name} onChange={e => setName(e.target.value)}
+            maxLength={50} required placeholder="Untitled project" />
+        </label>
+        {error && <p role="alert">{error}</p>}
+        <footer>
+          <button type="button" onClick={cancel} disabled={saving}>Cancel</button>
+          <button className="primary-action" disabled={saving || !name.trim()}>Create project</button>
+        </footer>
+      </form>
+    </Sheet>
   );
 }
