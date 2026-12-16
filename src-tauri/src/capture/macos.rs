@@ -1,6 +1,7 @@
 // macOS-specific capture implementation using native ScreenCaptureKit
 
-use std::path::PathBuf;
+use crate::state::SelectedFrame;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use screen_capture::{Recorder, RecordingConfig};
 use log::{debug, info};
@@ -15,6 +16,7 @@ pub struct ScreenCapturer {
     mic_enabled: bool,
     audio_device_id: Option<String>,
     pre_initialized: bool,
+    prepared_region: Option<SelectedFrame>,
     prepared_output_path: Option<PathBuf>,
 }
 
@@ -28,23 +30,32 @@ impl ScreenCapturer {
             mic_enabled,
             audio_device_id,
             pre_initialized: false,
+            prepared_region: None,
             prepared_output_path: None,
         }
     }
     
+    pub fn matches_configuration(
+        &self,
+        directory: &Path,
+        mic_enabled: bool,
+        audio_device_id: Option<&str>,
+        region: Option<SelectedFrame>,
+    ) -> bool {
+        self.output_folder == directory
+            && self.mic_enabled == mic_enabled
+            && self.audio_device_id.as_deref() == audio_device_id
+            && self.prepared_region == region
+    }
+
     /// Pre-initialize the recorder (slow, ~2-3 seconds) so it's ready to start instantly
-    pub async fn pre_initialize(&mut self, region: Option<(u32, u32, u32, u32)>) -> Result<(), String> {
+    pub async fn pre_initialize(&mut self, region: Option<SelectedFrame>) -> Result<(), String> {
         info!("🚀 Pre-initializing ScreenCaptureKit (this takes 2-3 seconds)...");
         let init_start = Instant::now();
         
         // Get next sequential recording path and store it
         let output_path = self.get_next_output_path();
         debug!("📝 Prepared output path: {:?}", output_path);
-        
-        // Convert region tuple to CaptureRegion if provided
-        let capture_region = region.map(|(x, y, width, height)| {
-            screen_capture::CaptureRegion { x, y, width, height }
-        });
         
         // Create recording configuration
         let config = RecordingConfig {
@@ -54,14 +65,15 @@ impl ScreenCapturer {
             capture_cursor: true,
             capture_microphone: self.mic_enabled,
             microphone_device_id: self.audio_device_id.clone(),
-            display_id: Some(0),
-            region: capture_region,
+            display_id: region.map(|frame| frame.display_id),
+            region: region.map(SelectedFrame::region),
         };
 
         // Create recorder (this is the slow part - initializes ScreenCaptureKit)
         let recorder = Recorder::new(config)
             .map_err(|e| format!("Failed to create recorder: {}", e))?;
 
+        self.prepared_region = region;
         self.recorder = Some(recorder);
         self.prepared_output_path = Some(output_path);
         self.pre_initialized = true;
@@ -72,22 +84,16 @@ impl ScreenCapturer {
         Ok(())
     }
 
-    /// Request screen recording permission
-    /// Reserved for explicit permission checking (currently ScreenCaptureKit prompts automatically)
-    #[allow(dead_code)]
-    pub async fn request_permission() -> Result<bool, String> {
-        // On macOS, ScreenCaptureKit will prompt for permission when needed
-        debug!("📸 Screen recording permission will be requested on first capture");
-        Ok(true)
-    }
-
     /// Start recording the screen with optional region
     /// If pre_initialize() was called, this should be instant (<100ms)
-    pub async fn start_recording(&mut self, _region: Option<(u32, u32, u32, u32)>) -> Result<(), String> {
+    pub async fn start_recording(&mut self, region: Option<SelectedFrame>) -> Result<(), String> {
         if self.is_recording {
             return Err("Already recording".to_string());
         }
 
+        if self.prepared_region != region {
+            return Err("The frame changed. Wait for it to be ready and try again.".into());
+        }
         let start_time = Instant::now();
         
         // Check if we have a pre-initialized recorder
@@ -200,6 +206,45 @@ impl ScreenCapturer {
             recorder.duration()
         } else {
             0.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuse_requires_the_same_project_audio_and_display_frame() {
+        let folder = Path::new("Movies/Project A");
+        let mic = Some("external");
+        let frame = SelectedFrame {
+            display_id: 1,
+            x: 10,
+            y: 20,
+            width: 360,
+            height: 640,
+        };
+        let mut capturer = ScreenCapturer::new(folder.to_owned(), true, mic.map(str::to_owned));
+        capturer.prepared_region = Some(frame);
+        assert!(capturer.matches_configuration(folder, true, mic, Some(frame)));
+        assert!(!capturer.matches_configuration(
+            Path::new("Movies/Project B"),
+            true,
+            mic,
+            Some(frame)
+        ));
+        assert!(!capturer.matches_configuration(folder, false, mic, Some(frame)));
+        assert!(!capturer.matches_configuration(folder, true, None, Some(frame)));
+        assert!(!capturer.matches_configuration(folder, true, mic, None));
+        for changed in [
+            SelectedFrame {
+                display_id: 2,
+                ..frame
+            },
+            SelectedFrame { x: 100, ..frame },
+        ] {
+            assert!(!capturer.matches_configuration(folder, true, mic, Some(changed)));
         }
     }
 }

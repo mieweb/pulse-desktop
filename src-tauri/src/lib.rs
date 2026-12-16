@@ -1,4 +1,8 @@
 mod commands;
+#[cfg(target_os = "macos")]
+mod remote;
+#[cfg(target_os = "macos")]
+mod thumbnails;
 mod events;
 mod state;
 mod capture;
@@ -19,11 +23,32 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            remote::remote_networks,
+            #[cfg(target_os = "macos")]
+            remote::remote_open,
+            #[cfg(target_os = "macos")]
+            remote::remote_status,
+            #[cfg(target_os = "macos")]
+            remote::remote_approve,
+            #[cfg(target_os = "macos")]
+            remote::remote_close,
+            #[cfg(target_os = "macos")]
+            remote::remote_pause,
+            #[cfg(target_os = "macos")]
+            remote::remote_forget,
+            #[cfg(target_os = "macos")]
+            remote::remote_stop_take,
+            #[cfg(target_os = "macos")]
+            thumbnails::clip_thumbnail,
             commands::set_output_folder,
             commands::set_mic_enabled,
             commands::get_audio_devices,
             commands::set_audio_device,
+            #[cfg(target_os = "macos")]
             commands::authorize_capture,
+            #[cfg(target_os = "macos")]
+            commands::open_screen_recording_settings,
             commands::get_output_folder,
             commands::init_hotkey,
             commands::start_recording,
@@ -127,6 +152,12 @@ pub fn run() {
             
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::RunEvent::Exit) {
+                tauri::async_runtime::block_on(remote::remote_close());
+            }
+        });
 }

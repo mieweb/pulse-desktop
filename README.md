@@ -1,101 +1,144 @@
 # Pulse Desktop
 
-Check out [pulse](https://github.com/mieweb/pulse) to get pulse and this repo together.
+Pulse Desktop captures a Mac display or a selected region as H.264 MP4. Choose a project and hold
+the red shutter or `Cmd+Shift+R`. Release to save the clip in `~/Movies/PushToHold/<project>`.
+The iPhone remote proof of concept works with the companion build of [Pulse Cam](https://github.com/mieweb/pulse).
+The Windows capture backend is still a stub.
 
-**Minimal push-to-hold screen recorder for macOS and Windows**
+## Build and run on Mac
 
-Push-to-hold screen capture with the simplicity of a walkie-talkie. Press `Cmd+Shift+R` (macOS) or `Ctrl+Shift+R` (Windows), hold to record, release to save. Videos are automatically saved to your Movies folder.
-
-> **🚧 Architecture Update**: Migrating from FFmpeg-based transcoding to native OS APIs (ScreenCaptureKit + Desktop Duplication) for better performance and Retina support. See [MIGRATION_NOTES.md](MIGRATION_NOTES.md) for details.
-
-## Features
-
-- ✅ **Push-to-hold recording** - Press and hold to record, release to save
-- ✅ **Global hotkey** - Works from any application (`Cmd+Shift+R` / `Ctrl+Shift+R`)
-- ✅ **Full screen capture** - Records entire display at 30 FPS
-- 🚧 **MP4 video output** - Migrating to native H.264 encoding (hardware accelerated)
-- ✅ **Sequential file naming** - `recording-1.mp4`, `recording-2.mp4`, etc.
-- ✅ **Automatic folder creation** - Saves to `~/Movies/PushToHold` (macOS) or `~/Videos/PushToHold` (Windows)
-- ⏳ Microphone audio toggle (coming soon)
-- ⏳ Region selection with aspect ratio presets (coming soon)
-
-## System Requirements
-
-### macOS
-- macOS 11.0 or later
-- Screen Recording permission (prompted on first use)
-- **FFmpeg** (temporary, until native implementation complete)
-  ```bash
-  brew install ffmpeg
-  ```
-
-### Windows
-- Windows 10 or later
-- **FFmpeg** (temporary, until native implementation complete)
-  - Download from [ffmpeg.org](https://ffmpeg.org/download.html)
-  - Add to PATH
-
-## Quick Start
-
-### Prerequisites
-- **Deno** - JavaScript/TypeScript runtime ([install](https://deno.com/))
-- **Rust** - For Tauri backend ([install](https://www.rust-lang.org/tools/install))
-- **Xcode Command Line Tools** (macOS only)
-  ```bash
-  xcode-select --install
-  ```
-
-### Running the App
+Install Xcode Command Line Tools, Node 24 with npm, Deno 2, and stable Rust. The production build
+uses the Xcode macOS SDK and the native ScreenCaptureKit and AVFoundation frameworks. The packaged
+Mac app uses the Developer ID Application identity for team `X5873NL7XM` in
+[`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json). The signing certificate and private key
+must be available in the build machine’s keychain. From the workspace root run
 
 ```bash
-# Clone and navigate to the project
-cd pulse-desktop
-
-# Run in development mode
-deno task tauri dev
+npm ci
+npm run tauri -- build --bundles app
+app=target/release/bundle/macos/pulse-desktop.app
+codesign --verify --strict --verbose=2 "$app"
+codesign -d -r- "$app"
+open "$app"
 ```
 
-This will:
-1. Start the Vite dev server (React frontend)
-2. Compile and run the Rust/Tauri backend
-3. Open the desktop application window
+The designated requirement should include `com.horner.pulse-desktop` and the signing team.
+Keeping these stable lets macOS recognize the same app after a rebuild. A local signed build
+still needs separate notarization before public distribution.
 
-### Other Commands
+For development without the release certificate, use `npm run tauri -- dev`. To test a packaged
+app with another certificate, run `security find-identity -v -p codesigning` and pass a consistent
+local identity in a Tauri build override. Changing identities can require fresh consent.
 
 ```bash
-# Build for production
-deno task tauri build
-
-# Run frontend only (UI development)
-deno task dev
-
-# Run tests
-deno task test
+npm run tauri -- build --bundles app --config '{"bundle":{"macOS":{"signingIdentity":"Apple Development: Your Name (ID)"}}}'
 ```
 
-## Using Pulse Desktop
+The built app targets macOS 12.3 or later. The root `Cargo.lock` pins the native Tauri packages to
+versions compatible with the JavaScript lockfile. Keep both lockfiles when building a fresh checkout
+or rebuilding locally. For a development window use `npm run tauri -- dev`. For native unit and
+documentation tests run `cargo test --workspace --locked` from the same directory.
 
-1. **Launch the app** - Run `deno task tauri dev`
-2. **Create/select a project** - Choose a project name for organizing your recordings
-3. **Record** - Press and hold `Cmd+Shift+R` (macOS) or `Ctrl+Shift+R` (Windows)
-4. **Release to save** - Your recording is automatically saved
-5. **Manage clips** - View your timeline, drag to reorder clips, edit labels, or delete
+To exercise native capture on a logged-in Mac with an awake display, run
+`crates/screen-capture/tests/macos-region.sh` from a terminal with screen recording permission.
+This check uses Xcode, Python 3, FFmpeg and ffprobe. It records a generated color pattern, decodes
+the resulting MP4, and checks the off-center crop, frame proportions and duration of a static take.
+On macOS 14 and later it also verifies the same crop in the 270 × 480 preview before and during
+recording. All capture in the check is restricted to the test window.
+Run `crates/screen-capture/tests/macos-microphone.sh` with the same tools to check audio sample
+timing, synchronization and decoded AAC tone quality. On macOS 13 and later it also exercises
+the ScreenCaptureKit audio callback with separate left and right tones. These tests use generated
+audio and need no capture permissions.
 
-### Timeline Features
-- **Drag-drop reordering** - Click and hold any clip, drag to new position (blue pulsing line shows where it will drop)
-- **Keyboard navigation** - Use arrow keys to navigate, Cmd+Arrow to reorder
-- **Edit labels** - Click on any clip filename to rename
-- **Undo/Redo** - Cmd+Z / Cmd+Shift+Z for timeline changes
+## Record on the Mac
+
+Choose **New project** or select an existing project in the sidebar. The capture bar shows the
+current frame and audio source. Open **Full screen** to select a portrait, landscape or freeform area.
+Drag within an existing frame to move it, draw a new one to resize, or press Escape to cancel.
+The size shown is in display points. The saved file uses the display's pixel scale.
+Use **Mic on** or **Mic off** to toggle recording audio. The adjacent arrow opens
+**Audio settings**. Choose an **Audio source** for this session.
+
+- **Default microphone** follows the Mac input at the start of each take. You can choose a
+  specific microphone without changing your Mac’s default. Reconnect a missing microphone or
+  choose another input. Pulse requests 48 kHz mono, 16-bit PCM from AVFoundation.
+- **Mac system audio** on macOS 13 or later captures sound from other apps across the Mac,
+  including apps outside the selected region. It excludes Pulse Desktop and leaves the
+  microphone off. **System on** and **System off** toggle the selected source.
+  This choice applies to local and paired recordings until you switch sources or quit.
+  After restarting Pulse, the default microphone is selected again.
+
+If Pulse needs permission, click **Open System Settings** in the notice. Enable **pulse-desktop.app**
+in **Privacy & Security → Screen & System Audio Recording**, then reopen Pulse and check the frame.
+Older macOS versions call this pane **Screen Recording**. If Pulse is missing from the list, open the
+capture area control in Pulse and choose **Check screen recording access** to request permission.
+A development process and the app launched from Finder can have different permissions.
+
+If migrating from an ad-hoc build and the switch stays on while access fails, quit Pulse and
+verify the new signature first. To remove the stale Screen Recording entry for Pulse alone, run
+`tccutil reset ScreenCapture com.horner.pulse-desktop` once. Reopen the signed app, choose
+**Check screen recording access**, and approve it in macOS. Skip this reset on routine updates.
+
+<img src="docs/screen-recording-access.png" width="482" alt="Screen recording permission notice with the Open System Settings button">
+
+## Capture from an iPhone
+
+1. Open a project, move the Mac window to the display you want to capture and choose **Pair iPhone**.
+   Use **Choose 9:16 frame** to draw the capture area.
+2. Select the Wi-Fi or Ethernet interface and choose **Show QR code**. In the desired copy of
+   Pulse Cam, open **New project → Desktop remote → Scan Mac QR code**. Scan within two minutes,
+   tap **Pair with Mac** and choose **Approve iPhone** on the Mac. Both devices must be on
+   the same directly connected private IPv4 subnet.
+3. In a project on the paired iPhone, tap **+ → Mac display**. Check the selected frame in the
+   preview. Hold the shutter and release to add the recording to the project. The Mac audio
+   setting applies unless you choose the iPhone microphone. In that mode the Mac saves a silent
+   video and the iPhone adds your voice to the project copy. Pulse excludes its own Mac windows.
+4. Use **Stop take** on the Mac if needed. Closing Desktop remote on the phone keeps the pairing.
+   Once the phone stops checking in, the local shutter and shortcut are available again.
+5. Reopen **Desktop remote** to reconnect automatically after either app restarts. Choose a 9:16
+   frame if needed. A pending transfer can be retried while its original video remains in place.
+
+### Live preview
+
+With macOS 14 or later and Screen Recording access, the approved phone can request a preview of
+the selected 9:16 frame before and during a take. **Live on iPhone** indicates recent preview
+activity. Click it and choose **Pause remote** to stop sharing. During a take, choose **Stop take**
+first. Preview frames are silent, low-resolution JPEGs generated on demand and kept in memory.
+The Mac sends the full MP4 separately when you finish recording. Earlier macOS versions can
+record without a preview.
+
+### Remembering an iPhone
+
+After approval, Pulse Desktop remembers one iPhone. The Mac Keychain holds the TLS identity,
+a hash of the phone token, the selected network and the pending transfer record. Pulse Cam
+keeps its token and the certificate fingerprint in the iPhone Keychain. While enabled, Pulse
+Desktop listens on the selected interface when the app is open and advertises a local
+`_pulsecam-ptt._tcp` service. Pulse Cam can find a changed address or port using Bonjour and
+checks the saved certificate before authenticating. A connection never starts a recording by itself.
+
+Open **iPhone remote** or **iPhone paired** to **Pause remote** without losing the pairing.
+Use **Resume remote** to re-enable it or change networks. Choose **Forget iPhone** to revoke
+access, or **Forget Mac** on the connected phone. When forgetting offline, remove the pairing
+on both devices. Temporary pairings from previous builds require one new scan.
+
+## Review clips
+
+The sidebar and clip list show thumbnails, counts and total duration. Use the play button to open a
+clip in the system player. Select a clip name to edit its label. Removing a clip hides it from the
+project and leaves the source file in place. Drag to reorder, or focus a row and use the arrow keys
+with Command. Undo with `Cmd+Z` and redo with `Cmd+Shift+Z`. History belongs to the open timeline
+and resets when the timeline reloads. The Mac still stores local media and `timeline.json`. It does
+not yet open or synchronize the phone's editable `.pulse` document.
+
+## App artwork
+
+The macOS icon in `src-tauri/icons/icon.icns` uses the iPhone app's `assets/expo.icon` layers,
+compiled with Xcode for macOS. The Windows and PNG variants use Pulse Cam's mobile PNG artwork.
+When the phone artwork changes, regenerate the desktop icons from the same sources, then check the
+packaged app icon in Finder and the Dock.
 
 ## Development
 
 ### Recommended IDE Setup
 
 - [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
-
-## Running for developers
-
-```
-npm install
-npm run tauri dev
-```

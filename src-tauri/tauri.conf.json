@@ -10,11 +10,14 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
-        "title": "pulse-desktop",
-        "width": 800,
-        "height": 600
+        "title": "Pulse",
+        "width": 968,
+        "height": 660,
+        "minWidth": 740,
+        "minHeight": 500
       }
     ],
     "security": {
@@ -23,6 +26,11 @@
   },
   "bundle": {
     "active": true,
+    "macOS": {
+      "minimumSystemVersion": "12.3",
+      "signingIdentity": "Developer ID Application: Medical Informatics Engineering, Inc. (X5873NL7XM)",
+      "entitlements": "entitlements.plist"
+    },
     "targets": "all",
     "icon": [
       "icons/32x32.png",

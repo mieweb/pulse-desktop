@@ -1,0 +1,9 @@
+.pairing-code {
+  display: block;
+  width: min(248px, 44vh);
+  aspect-ratio: 1;
+  align-self: center;
+  border-radius: 12px;
+  background: white;
+}
+.phone-frame { justify-content: flex-start; padding: 13px; background: var(--fill); border-radius: 12px; }

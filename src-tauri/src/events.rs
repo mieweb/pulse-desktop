@@ -40,8 +40,21 @@ pub fn emit_clip_saved(app: &AppHandle, event: ClipSavedEvent) -> Result<(), Str
         .map_err(|e| format!("Failed to emit clip-saved: {}", e))
 }
 
+// Startup and shutter failures use different codes. Check permission only for
+// capture failures, leaving file and save errors intact even on an unapproved Mac.
+#[cfg(target_os = "macos")]
+fn recording_error_code(code: &str, has_access: impl FnOnce() -> bool) -> &str {
+    if matches!(code, "capture-unavailable" | "CAPTURE_ERROR") && !has_access() {
+        "screen-capture-permission"
+    } else {
+        code
+    }
+}
+
 /// Emit error event to frontend
 pub fn emit_error(app: &AppHandle, code: &str, message: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let code = recording_error_code(code, screen_capture::has_screen_access);
     app.emit(
         "recording-error",
         ErrorEvent {
@@ -56,4 +69,20 @@ pub fn emit_error(app: &AppHandle, code: &str, message: &str) -> Result<(), Stri
 pub fn emit_project_required(app: &AppHandle) -> Result<(), String> {
     app.emit("project-required", ())
         .map_err(|e| format!("Failed to emit project-required: {}", e))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::recording_error_code;
+
+    #[test]
+    fn only_capture_failures_without_access_offer_screen_recording_settings() {
+        for code in ["capture-unavailable", "CAPTURE_ERROR"] {
+            assert_eq!(recording_error_code(code, || false), "screen-capture-permission");
+            assert_eq!(recording_error_code(code, || true), code);
+        }
+        for code in ["SAVE_ERROR", "FOLDER_ERROR"] {
+            assert_eq!(recording_error_code(code, || panic!("irrelevant permission check")), code);
+        }
+    }
 }

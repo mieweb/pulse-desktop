@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import type { AppSettings } from '../types';
 import { useActivity } from './useActivity';
 
@@ -12,11 +13,14 @@ export function useSettings() {
   
   const [settings, setSettings] = useState<AppSettings>({
     outputFolder: DEFAULT_OUTPUT_FOLDER,
-    captureMode: 'full',
-    aspectRatio: '16:9',
-    scaleToPreset: false,
     micEnabled: true,
   });
+
+  useEffect(() => {
+    void invoke<string>('get_output_folder')
+      .then(outputFolder => setSettings(current => ({ ...current, outputFolder })))
+      .catch(error => console.warn('Could not load the output folder', error));
+  }, []);
 
   const updateSettings = (partial: Partial<AppSettings>) => {
     updateActivity();

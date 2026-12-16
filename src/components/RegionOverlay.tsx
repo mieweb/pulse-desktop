@@ -1,11 +1,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import type { CaptureRegion, AspectRatio } from '../types';
 import './RegionOverlay.css';
 
 interface RegionOverlayProps {
   isVisible: boolean;
   aspectRatio: AspectRatio;
-  scaleToPreset: boolean;
   onRegionSelected: (region: CaptureRegion) => void;
   onCancel: () => void;
 }
@@ -21,7 +21,6 @@ interface DragState {
 export function RegionOverlay({
   isVisible,
   aspectRatio,
-  scaleToPreset,
   onRegionSelected,
   onCancel,
 }: RegionOverlayProps) {
@@ -32,6 +31,22 @@ export function RegionOverlay({
     currentX: 0,
     currentY: 0,
   });
+
+  const [existing, setExisting] = useState<CaptureRegion | null>(null);
+  const movingOffset = useRef<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    let mounted = true;
+    void invoke<[number, number, number, number] | null>('get_capture_region').then((frame) => {
+      if (!mounted || !frame) return;
+      const [x, y, width, height] = frame;
+      const ratio = aspectRatio === '9:16' ? 9 / 16 : aspectRatio === '16:9' ? 16 / 9 : null;
+      if ((!ratio || Math.abs(width - height * ratio) <= 1) &&
+          x + width <= window.innerWidth && y + height <= window.innerHeight) {
+        setExisting({ x, y, width, height });
+      }
+    }).catch(() => {});
+    return () => { mounted = false; };
+  }, [aspectRatio]);
 
   const overlayRef = useRef<HTMLDivElement>(null);
 
@@ -91,7 +106,17 @@ export function RegionOverlay({
 
   // Calculate selection rectangle
   const getSelectionRect = useCallback(() => {
-    if (!dragState.isDragging) return null;
+    if (!dragState.isDragging) {
+      return existing && { left: existing.x, top: existing.y, width: existing.width, height: existing.height };
+    }
+    if (movingOffset.current && existing) {
+      return {
+        left: Math.max(0, Math.min(window.innerWidth - existing.width, dragState.currentX - movingOffset.current.x)),
+        top: Math.max(0, Math.min(window.innerHeight - existing.height, dragState.currentY - movingOffset.current.y)),
+        width: existing.width,
+        height: existing.height,
+      };
+    }
 
     let { startX, startY, currentX, currentY } = dragState;
 
@@ -108,52 +133,17 @@ export function RegionOverlay({
     const height = Math.abs(currentY - startY);
 
     return { left, top, width, height };
-  }, [dragState, aspectRatio, constrainToAspectRatio]);
-
-  // Calculate output resolution
-  const getOutputResolution = useCallback(() => {
-    const rect = getSelectionRect();
-    if (!rect) return null;
-
-    if (!scaleToPreset || aspectRatio === 'none') {
-      return { width: Math.round(rect.width), height: Math.round(rect.height) };
-    }
-
-    // Scale to preset resolution
-    const presets = {
-      '16:9': [
-        { width: 1920, height: 1080 },
-        { width: 2560, height: 1440 },
-        { width: 3840, height: 2160 },
-      ],
-      '9:16': [
-        { width: 1080, height: 1920 },
-        { width: 1440, height: 2560 },
-        { width: 2160, height: 3840 },
-      ],
-    };
-
-    const ratioPresets = presets[aspectRatio as keyof typeof presets];
-    if (!ratioPresets) return { width: Math.round(rect.width), height: Math.round(rect.height) };
-
-    // Find closest preset by total pixels
-    const capturePixels = rect.width * rect.height;
-    const closest = ratioPresets.reduce((prev, current) => {
-      const prevDiff = Math.abs(prev.width * prev.height - capturePixels);
-      const currentDiff = Math.abs(current.width * current.height - capturePixels);
-      return currentDiff < prevDiff ? current : prev;
-    });
-
-    return closest;
-  }, [getSelectionRect, scaleToPreset, aspectRatio]);
+  }, [dragState, existing, aspectRatio, constrainToAspectRatio]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    if (!overlayRef.current) return;
+    if (!overlayRef.current || (e.target as Element).closest('button')) return;
 
     const rect = overlayRef.current.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    movingOffset.current = existing && x > existing.x + 7 && x < existing.x + existing.width - 7 &&
+      y > existing.y + 7 && y < existing.y + existing.height - 7 ? { x: x - existing.x, y: y - existing.y } : null;
     setDragState({
       isDragging: true,
       startX: x,
@@ -161,7 +151,7 @@ export function RegionOverlay({
       currentX: x,
       currentY: y,
     });
-  }, []);
+  }, [existing]);
 
   const handleMouseMove = useCallback((e: React.MouseEvent) => {
     if (!dragState.isDragging || !overlayRef.current) return;
@@ -239,7 +229,6 @@ export function RegionOverlay({
   if (!isVisible) return null;
 
   const selectionRect = getSelectionRect();
-  const outputRes = getOutputResolution();
 
   return (
     <div
@@ -288,15 +277,14 @@ export function RegionOverlay({
       {/* Instructions */}
       <div className="overlay-instructions">
         <div className="instruction-panel">
-          <h3>Select Capture Region</h3>
-          <p>Click and drag to select the area to record</p>
+          <h3>Choose capture area</h3>
+          <p>{existing ? 'Drag inside the frame to move it, or draw a new frame.' : 'Drag to select the area to record.'}</p>
           {aspectRatio !== 'none' && (
-            <p className="aspect-info">Constraining to {aspectRatio} aspect ratio</p>
+            <p className="aspect-info">{aspectRatio} frame</p>
           )}
-          {outputRes && (
+          {selectionRect && (
             <p className="resolution-info">
-              Output: {outputRes.width} × {outputRes.height}
-              {scaleToPreset && aspectRatio !== 'none' && ' (scaled)'}
+              {Math.round(selectionRect.width)} × {Math.round(selectionRect.height)} pt
             </p>
           )}
         </div>
@@ -309,7 +297,7 @@ export function RegionOverlay({
           className="cancel-button"
           aria-label="Cancel region selection"
         >
-          ✕ Cancel
+          Cancel
         </button>
         <div className="shortcut-hint">Press Esc to cancel</div>
       </div>

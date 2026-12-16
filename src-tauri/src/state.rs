@@ -18,6 +18,22 @@ pub enum PreInitStatus {
     ShuttingDown,
 }
 
+/// A region in display-local points measured from the upper-left corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectedFrame {
+    pub display_id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl SelectedFrame {
+    pub fn region(self) -> screen_capture::CaptureRegion {
+        screen_capture::CaptureRegion { x: self.x, y: self.y, width: self.width, height: self.height }
+    }
+}
+
 /// Application state for managing recording settings
 pub struct AppState {
     pub output_folder: Mutex<PathBuf>,
@@ -28,7 +44,7 @@ pub struct AppState {
     #[allow(dead_code)]
     pub is_recording: Mutex<bool>,
     pub capturer: Mutex<Option<ScreenCapturer>>,
-    pub capture_region: Mutex<Option<(u32, u32, u32, u32)>>, // x, y, width, height
+    pub capture_region: Mutex<Option<SelectedFrame>>,
     pub current_project: Mutex<Option<String>>,
     pub watcher_control: Mutex<Option<WatcherControl>>,
     

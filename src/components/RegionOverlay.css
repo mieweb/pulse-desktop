@@ -28,7 +28,7 @@
 /* Selection Rectangle */
 .selection-rect {
   position: absolute;
-  border: 2px solid #3b82f6;
+  border: 2px solid #ff383c;
   border-radius: 4px;
   box-shadow: 
     0 0 0 1px rgba(255, 255, 255, 0.5),
@@ -68,7 +68,7 @@
   position: absolute;
   width: 8px;
   height: 8px;
-  background: #3b82f6;
+  background: #ff383c;
   border: 2px solid white;
   border-radius: 50%;
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
@@ -118,22 +118,22 @@
   margin: 0 0 0.5rem 0;
   font-size: 1rem;
   font-weight: 600;
-  color: #1f2937;
+  color: #1c1c1e;
 }
 
 .instruction-panel p {
   margin: 0.25rem 0;
   font-size: 0.875rem;
-  color: #6b7280;
+  color: #636366;
 }
 
 .aspect-info {
-  color: #3b82f6 !important;
+  color: #ff383c !important;
   font-weight: 500;
 }
 
 .resolution-info {
-  color: #059669 !important;
+  color: #1c1c1e !important;
   font-weight: 600;
   font-family: 'SF Mono', Monaco, 'Cascadia Code', monospace;
 }
@@ -159,7 +159,7 @@
   backdrop-filter: blur(10px);
   color: white;
   border: none;
-  border-radius: 0.5rem;
+  border-radius: 1.5rem;
   font-weight: 600;
   font-size: 0.875rem;
   cursor: pointer;
@@ -190,7 +190,7 @@
 /* Dark Mode */
 @media (prefers-color-scheme: dark) {
   .instruction-panel {
-    background: rgba(31, 41, 55, 0.95);
+    background: rgba(28, 28, 30, 0.95);
     border-color: rgba(55, 65, 81, 0.5);
   }
 
@@ -203,11 +203,11 @@
   }
 
   .aspect-info {
-    color: #60a5fa !important;
+    color: #ff7577 !important;
   }
 
   .resolution-info {
-    color: #10b981 !important;
+    color: #f2f2f7 !important;
   }
 }
 

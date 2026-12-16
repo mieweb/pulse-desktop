@@ -72,31 +72,7 @@ impl NativeRecorder {
     pub fn new(config: &RecordingConfig) -> Result<Self, String> {
         info!("🚀 Initializing macOS ScreenCaptureKit recorder");
         
-        // Get display dimensions
-        // For now, use primary display dimensions (0 = main display)
-        // TODO: Get actual display dimensions from Core Graphics
-        let display_id = config.display_id.unwrap_or(0);
-        
-        // For Retina displays, we'll capture at physical resolution
-        // ScreenCaptureKit handles this automatically
-        let (width, height) = if let Some(region) = config.region {
-            (region.width, region.height)
-        } else {
-            // TODO: Query actual display size
-            // For now, use a reasonable default
-            (1920, 1080)
-        };
-        
-        let recorder = ScreenCaptureRecorder::new(
-            config.output_path.to_str().unwrap(),
-            width,
-            height,
-            config.fps,
-            config.quality,
-            display_id,
-            config.capture_microphone,
-            config.microphone_device_id.as_deref(),
-        )?;
+        let recorder = ScreenCaptureRecorder::new(config)?;
         
         Ok(Self {
             recorder: Some(recorder),

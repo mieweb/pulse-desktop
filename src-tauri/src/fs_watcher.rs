@@ -102,7 +102,7 @@ pub fn watch_output_folder(app: AppHandle, output_folder: PathBuf) -> NotifyResu
 }
 
 /// Check if a path is a video file based on extension
-fn is_video_file(path: &std::path::Path) -> bool {
+pub(crate) fn is_video_file(path: &std::path::Path) -> bool {
     if let Some(ext) = path.extension() {
         let ext_str = ext.to_string_lossy().to_lowercase();
         matches!(ext_str.as_str(), "mp4" | "mov" | "avi" | "mkv" | "webm" | "m4v")

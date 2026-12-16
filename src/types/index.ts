@@ -1,6 +1,5 @@
 // Core types for Pulse Desktop
 
-export type CaptureMode = 'full' | 'region';
 export type AspectRatio = '16:9' | '9:16' | 'none';
 export type RecordingStatus = 'idle' | 'recording' | 'saving' | 'error';
 export type PreInitStatus = 'NotInitialized' | 'Initializing' | 'Ready' | 'ShuttingDown';
@@ -26,13 +25,8 @@ export interface RecordingState {
 
 export interface AppSettings {
   outputFolder: string;
-  captureMode: CaptureMode;
-  aspectRatio: AspectRatio;
-  scaleToPreset: boolean;
   micEnabled: boolean;
-  selectedAudioDevice?: string; // Audio device ID
-  captureRegion?: CaptureRegion;
-  currentProject?: string;
+  selectedAudioDevice?: AudioDevice;
 }
 
 // Audio device types
@@ -41,6 +35,7 @@ export interface AudioDevice {
   name: string;
   is_default: boolean;
   is_builtin: boolean;
+  is_system_audio: boolean;
 }
 
 // Project management types
@@ -48,6 +43,8 @@ export interface Project {
   name: string;
   createdAt: string;
   videoCount: number;
+  coverFilename: string | null;
+  durationMs: number;
   lastModified: string;
 }
 
