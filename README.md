@@ -43,6 +43,9 @@ To exercise native capture on a logged-in Mac with an awake display, run
 `crates/screen-capture/tests/macos-region.sh` from a terminal with screen recording permission.
 This check uses Xcode, Python 3, FFmpeg and ffprobe. It records a generated color pattern, decodes
 the resulting MP4, and checks the off-center crop, frame proportions and duration of a static take.
+Run `crates/screen-capture/tests/macos-microphone.sh` with the same tools to check audio sample
+timing, synchronization and decoded AAC tone quality. It uses generated audio and needs no capture
+permissions.
 
 ## Record on the Mac
 
@@ -50,7 +53,11 @@ Choose **New project** or select an existing project in the sidebar. The capture
 current frame and microphone. Open **Full screen** to select a portrait, landscape or freeform area.
 Drag within an existing frame to move it, draw a new one to resize, or press Escape to cancel.
 The size shown is in display points. The saved file uses the display's pixel scale.
-Use **Mic on** or **Mic off** to toggle audio and the adjacent arrow to select an input.
+Use **Mic on** or **Mic off** to toggle audio. The adjacent arrow opens **Microphone**.
+**System default** follows the Mac input at the start of each take. Choose a specific microphone
+to use it for this session without changing the system default. If that microphone disconnects,
+reconnect it or choose another input. Pulse requests 48 kHz mono, 16-bit PCM from AVFoundation
+before encoding the microphone track as AAC.
 
 If Pulse needs permission, click **Open System Settings** in the notice. Enable **pulse-desktop.app**
 in **Privacy & Security → Screen & System Audio Recording**, then reopen Pulse and check the frame.

@@ -341,10 +341,10 @@ pub async fn set_audio_device(app: AppHandle, device_id: String, state: State<'_
     {
         let mut device = state.selected_audio_device.lock()
             .map_err(|e| format!("Failed to lock selected_audio_device: {}", e))?;
-        *device = Some(device_id.clone());
+        *device = (!device_id.is_empty()).then_some(device_id);
     }
     
-    info!("🎤 Audio device changed to: {}", device_id);
+    info!("Microphone selection changed");
     
     if let Err(error) = reinitialize_capturer_if_needed(state).await {
         let _ = events::emit_error(&app, "capture-unavailable", &error);

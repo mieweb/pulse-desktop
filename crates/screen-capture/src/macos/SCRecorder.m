@@ -10,6 +10,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreAudio/AudioHardwareBase.h>
 #import <CoreVideo/CoreVideo.h>
 #import "SCRecorder.h"
 
@@ -34,6 +35,26 @@
     rust_log_error([msg UTF8String]); \
 } while(0)
 
+// Let AVFoundation convert the device's native PCM (including packed 24-bit
+// USB microphones) to a single, unambiguous format before handing it to AAC.
+static NSDictionary *microphonePCMSettings(void) {
+    return @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM),
+        AVSampleRateKey: @48000,
+        AVNumberOfChannelsKey: @1,
+        AVLinearPCMBitDepthKey: @16,
+        AVLinearPCMIsFloatKey: @NO,
+        AVLinearPCMIsBigEndianKey: @NO,
+        AVLinearPCMIsNonInterleaved: @NO
+    };
+}
+
+static AVCaptureAudioDataOutput *createMicrophoneOutput(void) {
+    AVCaptureAudioDataOutput *output = [[AVCaptureAudioDataOutput alloc] init];
+    output.audioSettings = microphonePCMSettings();
+    return output;
+}
+
 API_AVAILABLE(macos(12.3))
 @interface SCRecorderImpl : NSObject <SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate>
 
@@ -49,9 +70,7 @@ API_AVAILABLE(macos(12.3))
 @property (nonatomic, strong) NSString *audioDeviceID;  // User-selected audio device ID
 @property (nonatomic, assign) NSTimeInterval startTime;
 @property (nonatomic, assign) CMTime firstFrameTime;
-@property (nonatomic, assign) CMTime firstAudioTime;
 @property (nonatomic, assign) BOOL hasFirstFrame;
-@property (nonatomic, assign) BOOL hasFirstAudio;
 @property (nonatomic, assign) CMSampleBufferRef lastVideoFrame;
 @property (nonatomic, strong) dispatch_queue_t sampleQueue;
 @property (nonatomic, assign) BOOL isRecording;
@@ -114,9 +133,7 @@ API_AVAILABLE(macos(12.3))
         _audioDeviceID = audioDeviceID ? [NSString stringWithUTF8String:audioDeviceID] : nil;
         _isRecording = NO;
         _hasFirstFrame = NO;
-        _hasFirstAudio = NO;
         _firstFrameTime = kCMTimeZero;
-        _firstAudioTime = kCMTimeZero;
         _lastError = nil;
         _finalDuration = 0.0;
         
@@ -264,7 +281,7 @@ API_AVAILABLE(macos(12.3))
     if (_captureAudio) {
         [self setupAudioCapture];
         if (_audioSession.inputs.count == 0 || _audioSession.outputs.count == 0) {
-            _lastError = @"Microphone unavailable. Check microphone access in System Settings or turn off the Mac microphone.";
+            _lastError = _lastError ?: @"Microphone unavailable. Check microphone access in System Settings or turn off the Mac microphone.";
             return -1;
         }
     }
@@ -278,8 +295,6 @@ API_AVAILABLE(macos(12.3))
     // Reset first frame tracking - use a common time base for both audio and video
     _hasFirstFrame = NO;
     _firstFrameTime = kCMTimeZero;
-    _hasFirstAudio = NO;
-    _firstAudioTime = kCMTimeZero;
     
     // CRITICAL: Set recording flag BEFORE starting capture so audio frames aren't dropped
     _isRecording = YES;
@@ -378,36 +393,17 @@ API_AVAILABLE(macos(12.3))
 - (void)setupAudioCapture {
     _audioSession = [[AVCaptureSession alloc] init];
     
-    // Get audio device
-    // Note: Since this app requires macOS 12.3+ (ScreenCaptureKit), we use the default device
-    // User can specify a device ID if they want a specific one
-    AVCaptureDevice *audioDevice = nil;
-    
-    // If user specified a device ID, try to get that specific device
-    if (_audioDeviceID && _audioDeviceID.length > 0) {
-        audioDevice = [AVCaptureDevice deviceWithUniqueID:_audioDeviceID];
-        if (audioDevice) {
-            LOG_INFO(@"🎤 Using user-selected audio input: %@", audioDevice.localizedName);
-        } else {
-            LOG_WARN(@"⚠️ Specified audio device ID not found: %@, falling back to default", _audioDeviceID);
+    AVCaptureDevice *audioDevice = _audioDeviceID.length
+        ? [AVCaptureDevice deviceWithUniqueID:_audioDeviceID]
+        : [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+    if (!audioDevice.isConnected || ![audioDevice hasMediaType:AVMediaTypeAudio]) {
+        if (_audioDeviceID.length) {
+            _lastError = @"The selected microphone is unavailable. Reconnect it or choose another input in Microphone settings.";
         }
-    }
-    
-    // Fallback to default device
-    if (!audioDevice) {
-        audioDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
-    }
-    
-    if (!audioDevice) {
-        LOG_WARN(@"⚠️ No microphone found, continuing without audio");
         return;
     }
-    
-    // Log the selected device (INFO level so it's always visible) - only if not already logged above
-    if (!_audioDeviceID || _audioDeviceID.length == 0) {
-        LOG_INFO(@"🎤 Using audio input: %@", audioDevice.localizedName);
-    }
-    
+    LOG_INFO(@"Using microphone: %@", audioDevice.localizedName);
+
     NSError *error = nil;
     AVCaptureDeviceInput *audioInput = [AVCaptureDeviceInput deviceInputWithDevice:audioDevice error:&error];
     if (error || !audioInput) {
@@ -422,8 +418,7 @@ API_AVAILABLE(macos(12.3))
         return;
     }
     
-    // Setup audio output
-    AVCaptureAudioDataOutput *audioOutput = [[AVCaptureAudioDataOutput alloc] init];
+    AVCaptureAudioDataOutput *audioOutput = createMicrophoneOutput();
     [audioOutput setSampleBufferDelegate:self queue:_sampleQueue];
     
     if ([_audioSession canAddOutput:audioOutput]) {
@@ -438,56 +433,37 @@ API_AVAILABLE(macos(12.3))
 
 // AVCaptureAudioDataOutputSampleBufferDelegate method
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
-    if (!_isRecording || !_audioInput) {
+    if (!_isRecording || !_audioInput.readyForMoreMediaData || !CMSampleBufferDataIsReady(sampleBuffer)) {
         return;
     }
-    
-    if (_audioInput.readyForMoreMediaData) {
-        // Get the original presentation timestamp
-        CMTime originalTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-        
-        // On first audio frame, establish common time base (should match video)
-        // If video frame came first, use its time base; otherwise establish our own
-        if (!_hasFirstAudio && !_hasFirstFrame) {
-            _firstFrameTime = originalTime;  // Establish common time base
-            _firstAudioTime = originalTime;
-            _hasFirstAudio = YES;
-            _hasFirstFrame = YES;  // Mark that we've established the time base
-        } else if (!_hasFirstAudio) {
-            // Video started first, sync to its time base
-            _firstAudioTime = _firstFrameTime;
-            _hasFirstAudio = YES;
-        }
-        
-        // Calculate adjusted time (relative to common time base = zero)
-        CMTime adjustedTime = CMTimeSubtract(originalTime, _firstFrameTime);
-        
-        // Create new sample buffer with adjusted timestamp
-        CMSampleBufferRef adjustedBuffer = NULL;
-        CMSampleTimingInfo timingInfo;
-        timingInfo.presentationTimeStamp = adjustedTime;
-        timingInfo.decodeTimeStamp = kCMTimeInvalid;
-        timingInfo.duration = CMSampleBufferGetDuration(sampleBuffer);
-        
-        OSStatus status = CMSampleBufferCreateCopyWithNewTiming(
-            kCFAllocatorDefault,
-            sampleBuffer,
-            1,
-            &timingInfo,
-            &adjustedBuffer
-        );
-        
-        if (status == noErr && adjustedBuffer != NULL) {
-            BOOL success = [_audioInput appendSampleBuffer:adjustedBuffer];
-            if (!success) {
-                LOG_WARN(@"⚠️ Failed to append audio sample buffer");
-            } else {
-            }
-            CFRelease(adjustedBuffer);
-        } else {
-            LOG_ERROR(@"❌ Failed to create adjusted audio sample buffer (status: %d)", status);
-        }
+
+    // A single timing entry describes each PCM frame. The buffer's duration
+    // already includes all its frames and would multiply the duration again.
+    CMSampleTimingInfo timing;
+    OSStatus status = CMSampleBufferGetSampleTimingInfo(sampleBuffer, 0, &timing);
+    if (status != noErr || !CMTIME_IS_NUMERIC(timing.presentationTimeStamp)) {
+        LOG_WARN(@"Invalid microphone timing (status: %d)", status);
+        return;
     }
+    if (!_hasFirstFrame) {
+        _firstFrameTime = timing.presentationTimeStamp;
+        _hasFirstFrame = YES;
+    }
+    timing.presentationTimeStamp = CMTimeSubtract(timing.presentationTimeStamp, _firstFrameTime);
+    if (CMTIME_IS_NUMERIC(timing.decodeTimeStamp)) {
+        timing.decodeTimeStamp = CMTimeSubtract(timing.decodeTimeStamp, _firstFrameTime);
+    }
+
+    CMSampleBufferRef adjusted = NULL;
+    status = CMSampleBufferCreateCopyWithNewTiming(kCFAllocatorDefault, sampleBuffer, 1, &timing, &adjusted);
+    if (status != noErr || !adjusted) {
+        LOG_ERROR(@"Could not retime microphone audio (status: %d)", status);
+        return;
+    }
+    if (![_audioInput appendSampleBuffer:adjusted]) {
+        LOG_WARN(@"Could not append microphone audio: %@", _assetWriter.error);
+    }
+    CFRelease(adjusted);
 }
 
 // SCStreamOutput delegate method
@@ -664,33 +640,35 @@ typedef struct {
 
 AudioDeviceList* sc_get_audio_devices(void) {
     @autoreleasepool {
-        // Get default audio device
-        // Note: Since this app requires macOS 12.3+, we just return the default device
-        AVCaptureDevice *defaultDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
-        
-        AudioDeviceList* list = (AudioDeviceList*)malloc(sizeof(AudioDeviceList));
-        
-        if (defaultDevice) {
-            list->count = 1;
-            list->devices = (AudioDeviceInfo*)calloc(1, sizeof(AudioDeviceInfo));
-            
-            // Copy device ID
-            const char *idStr = [defaultDevice.uniqueID UTF8String];
-            list->devices[0].device_id = strdup(idStr);
-            
-            // Copy device name
-            const char *nameStr = [defaultDevice.localizedName UTF8String];
-            list->devices[0].device_name = strdup(nameStr);
-            
-            // Mark as default and check if built-in
-            list->devices[0].is_default = true;
-            NSString *deviceID = defaultDevice.uniqueID;
-            list->devices[0].is_builtin = [deviceID isEqualToString:@"BuiltInMicrophoneDevice"];
-        } else {
-            list->count = 0;
-            list->devices = NULL;
+        NSArray<AVCaptureDeviceType> *types;
+        if (@available(macOS 14.0, *)) {
+            types = @[AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal];
         }
-        
+#if __MAC_OS_X_VERSION_MIN_REQUIRED < 140000
+        else {
+            types = @[AVCaptureDeviceTypeBuiltInMicrophone, AVCaptureDeviceTypeExternalUnknown];
+        }
+#endif
+        AVCaptureDeviceDiscoverySession *discovery = [AVCaptureDeviceDiscoverySession
+            discoverySessionWithDeviceTypes:types mediaType:AVMediaTypeAudio
+            position:AVCaptureDevicePositionUnspecified];
+        AVCaptureDevice *defaultDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+        NSArray<AVCaptureDevice *> *devices = discovery.devices;
+        AudioDeviceList *list = calloc(1, sizeof(AudioDeviceList));
+        if (!list) return NULL;
+        list->devices = calloc(devices.count, sizeof(AudioDeviceInfo));
+        if (devices.count && !list->devices) {
+            free(list);
+            return NULL;
+        }
+        for (AVCaptureDevice *device in devices) {
+            if (!device.isConnected) continue;
+            AudioDeviceInfo *info = &list->devices[list->count++];
+            info->device_id = strdup(device.uniqueID.UTF8String);
+            info->device_name = strdup(device.localizedName.UTF8String);
+            info->is_default = [device.uniqueID isEqualToString:defaultDevice.uniqueID];
+            info->is_builtin = device.transportType == kAudioDeviceTransportTypeBuiltIn;
+        }
         return list;
     }
 }

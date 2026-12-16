@@ -35,9 +35,12 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
   const [screenAccess, setScreenAccess] = useState<boolean | null>(null);
   const { frame, label, aspect, remoteActive, refresh } = capture;
   const mic = settings.micEnabled;
+  const defaultMic = devices.find(device => device.is_default);
+  const missingMic = settings.selectedAudioDevice && !devices.some(device => device.id === settings.selectedAudioDevice);
 
   useEffect(() => {
     if (sheet !== 'audio') return;
+    setDevices([]);
     let mounted = true;
     void invoke<AudioDevice[]>('get_audio_devices').then(list => {
       if (mounted) setDevices(list);
@@ -125,15 +128,16 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
           <label className="check-row"><input type="checkbox" checked={mic} disabled={busy || locked}
             onChange={() => act(toggleMic)} />Record microphone audio</label>
           <label>Input device
-            <select value={settings.selectedAudioDevice ?? ''} disabled={busy || locked || !mic || !devices.length}
+            <select value={settings.selectedAudioDevice ?? ''} disabled={busy || locked || !mic || (!devices.length && !missingMic)}
               onChange={e => {
                 const deviceId = e.target.value;
                 void act(async () => {
                   await invoke('set_audio_device', { deviceId });
-                  onSettingsChange({ selectedAudioDevice: deviceId });
+                  onSettingsChange({ selectedAudioDevice: deviceId || undefined });
                 });
               }}>
-              <option value="" disabled>Automatic</option>
+              <option value="">{defaultMic ? `System default · ${defaultMic.name}` : 'System default'}</option>
+              {missingMic && <option value={settings.selectedAudioDevice} disabled>Selected microphone unavailable</option>}
               {devices.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
           </label>
