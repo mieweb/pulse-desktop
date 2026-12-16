@@ -12,15 +12,22 @@ interface PhoneRemoteProps {
 }
 
 export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
-  const { phase, remote, remoteActive, frame, aspect, refresh } = capture;
+  const { phase, remote, frame, aspect, refresh } = capture;
   const [networks, setNetworks] = useState<Network[]>([]);
   const [address, setAddress] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [confirmForget, setConfirmForget] = useState(false);
   const portrait = aspect === '9:16';
+  const newPair = !phase || phase === 'closed';
+  const stopped = phase === 'paused' || phase === 'offline';
+  const chooseNetwork = newPair || stopped;
+  const inviting = phase === 'inviting' || phase === 'approval';
+  const remembered = !newPair && !inviting;
+  const recording = phase === 'recording';
 
   useEffect(() => {
-    if (remoteActive) return;
+    if (!chooseNetwork) return;
     let mounted = true;
     async function readNetworks() {
       try {
@@ -35,7 +42,7 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
     void readNetworks();
     const timer = window.setInterval(readNetworks, 3000);
     return () => { mounted = false; clearInterval(timer); };
-  }, [remoteActive]);
+  }, [chooseNetwork]);
 
   async function act(command: string, args?: Record<string, unknown>) {
     setBusy(true);
@@ -43,6 +50,7 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
     try {
       await invoke(command, args);
       await refresh();
+      setConfirmForget(false);
     } catch (err) {
       setError(String(err));
     } finally {
@@ -50,27 +58,40 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
     }
   }
 
-  const paired = phase === 'paired' || phase === 'recording';
+  if (confirmForget && remembered && !recording) {
+    return (
+      <Sheet title="Forget iPhone?" onClose={() => setConfirmForget(false)}>
+        <p>This phone will need to scan a new code. Any unfinished transfers will stop. Saved recordings stay on the Mac.</p>
+        {error && <p role="alert">{error}</p>}
+        <footer>
+          <button disabled={busy} onClick={() => setConfirmForget(false)}>Keep pairing</button>
+          <button className="primary-action" disabled={busy} onClick={() => act('remote_forget')}>Forget iPhone</button>
+        </footer>
+      </Sheet>
+    );
+  }
   return (
-    <Sheet title={paired ? 'iPhone remote' : 'Pair iPhone'} onClose={onClose}>
-      {!remoteActive && <>
-        <p>Connect your iPhone to the same local network as this Mac. Choose a portrait frame for the phone shutter.</p>
+    <Sheet title={remembered ? 'iPhone remote' : 'Pair iPhone'} onClose={onClose}>
+      {newPair && <p>Use the same local network on both devices. After you approve the iPhone, it can reconnect whenever Pulse Desktop is open.</p>}
+      {phase === 'paused' && <p role="status">Your iPhone is remembered. Resume to allow it to reconnect on this network.</p>}
+      {phase === 'waiting' && <p role="status">Ready for your saved iPhone. Open Desktop remote in Pulse Cam to reconnect.</p>}
+      {chooseNetwork && (
         <label>Local network
           <select value={address} disabled={busy || !networks.length} onChange={e => setAddress(e.target.value)}>
             {!networks.length && <option value="">Connect to Wi-Fi or Ethernet</option>}
             {networks.map(n => <option key={n.address} value={n.address}>{n.name} · {n.address}</option>)}
           </select>
         </label>
-      </>}
+      )}
       {phase === 'inviting' && <>
-        <p role="status">Scan with your iPhone camera within two minutes, then approve the connection here.</p>
+        <p role="status">In Pulse Cam, open New project → Desktop remote → Scan Mac QR code. Scan within two minutes, then approve here.</p>
         {remote?.qr && <img className="pairing-code" src={'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(remote.qr)}
           alt="Scan to pair Pulse Cam with this Mac" />}
       </>}
-      {phase === 'approval' && <p role="status">Approve the request from {remote?.peer} only if you just scanned the code.</p>}
-      {paired && <p role="status">{phase === 'recording' ? 'Recording the selected frame.' :
-        'Your iPhone is connected. Hold the shutter in Pulse Cam to record. Choose iPhone narration there to use its microphone.'}</p>}
-      {phase !== 'recording' && phase !== 'inviting' && phase !== 'approval' && (
+      {phase === 'approval' && <p role="status">Remember the iPhone at {remote?.peer}? Approve only if you just scanned this code. This phone can control the selected frame until you pause or forget it.</p>}
+      {phase === 'paired' && <p role="status">Your iPhone is connected. Hold the shutter in Pulse Cam to record. Closing this window keeps the pairing.</p>}
+      {recording && <p role="status">Recording the selected frame.</p>}
+      {!recording && !inviting && (
         <button className="phone-frame" disabled={busy} onClick={() => act('open_region_selector', {
           aspectRatio: '9:16', scaleToPreset: false,
         })}>
@@ -78,16 +99,21 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
           {portrait && frame ? 'Move or resize frame · ' + frame[2] + ' × ' + frame[3] : 'Choose 9:16 frame'}
         </button>
       )}
+      {remembered && !recording && (
+        <button className="phone-frame" disabled={busy} onClick={() => setConfirmForget(true)}>
+          <Unplug size={16} />Forget iPhone
+        </button>
+      )}
       {(error || remote?.message) && <p role="alert">{error || remote?.message}</p>}
       <footer>
-        {remoteActive && phase !== 'recording' && (
-          <button disabled={busy} onClick={() => act('remote_close')}>
-            {paired && <Unplug size={15} />}{paired ? 'Disconnect' : 'Cancel pairing'}
-          </button>
+        {inviting && <button disabled={busy} onClick={() => act('remote_close')}>Cancel pairing</button>}
+        {remembered && !recording && phase !== 'paused' && (
+          <button disabled={busy} onClick={() => act('remote_pause')}>Pause remote</button>
         )}
-        {!remoteActive && (
-          <button className="primary-action" disabled={busy || !address} onClick={() => act('remote_open', { address })}>
-            <QrCode size={16} />Show QR code
+        {chooseNetwork && (
+          <button className="primary-action" disabled={busy || !address}
+            onClick={() => act('remote_open', { address, resume: stopped })}>
+            {stopped ? <><Smartphone size={16} />Resume remote</> : <><QrCode size={16} />Show QR code</>}
           </button>
         )}
         {phase === 'approval' && (
@@ -95,9 +121,9 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
             <Smartphone size={16} />Approve iPhone
           </button>
         )}
-        {phase === 'recording' && <button className="primary-action" disabled={busy}
+        {recording && <button className="primary-action" disabled={busy}
           onClick={() => act('remote_stop_take')}>Stop take</button>}
-        {phase === 'paired' && <button className="primary-action" onClick={onClose}>Done</button>}
+        {remembered && !recording && !stopped && <button className="primary-action" onClick={onClose}>Done</button>}
       </footer>
     </Sheet>
   );

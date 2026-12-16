@@ -10,7 +10,8 @@ impl Take for Fixture {
 
 /// Exercise the actual TLS listener, approval, take lifecycle and streaming using synthetic media.
 /// PULSE_REMOTE_TEST_DIR must be a private, freshly-created directory containing fixture.mp4.
-/// Pair from invitation.txt, create an approve file for desktop approval, then disconnect or create done.
+/// Pair from invitation.txt, create approve for Mac approval, and create restart
+/// to test a port change without a new QR. Forget the Mac or create done to stop.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a private test directory, a generated MP4 and a LAN client"]
 async fn synthetic_phone_session() {
@@ -30,7 +31,8 @@ async fn synthetic_phone_session() {
         })
         .unwrap();
     let capture: Start = Arc::new(move |_, _| Ok(Box::new(Fixture(fixture.clone()))));
-    let session = listen(net, capture).await.unwrap();
+    let mut session = listen(net.clone(), capture.clone()).await.unwrap();
+    let mut advertisement = None;
     std::fs::write(dir.join("invitation.txt"), &session.uri).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
     while !session.closed() && !dir.join("done").exists() {
@@ -40,6 +42,31 @@ async fn synthetic_phone_session() {
         );
         if session.status().await.phase == "approval" && dir.join("approve").exists() {
             session.approve().await.unwrap();
+        }
+        if dir.join("restart").is_file() {
+            std::fs::remove_file(dir.join("restart")).unwrap();
+            let previous = session;
+            previous.close().await;
+            drop(advertisement.take());
+            // Occupy the old address so recovery must use the remembered pin
+            // and Bonjour. No camera, microphone or production Keychain is used.
+            let old = tokio::net::TcpListener::bind((net.address, previous.port))
+                .await
+                .ok();
+            session = resume_for_test(&previous, net.clone(), capture.clone())
+                .await
+                .unwrap();
+            assert_ne!(session.port, previous.port);
+            assert_eq!(session.pin, previous.pin);
+            assert!(session.uri.is_empty());
+            assert_eq!(session.status().await.phase, "waiting");
+            drop(old);
+            advertisement =
+                Some(super::bonjour::advertise(&net.name, session.port, &session.pin).unwrap());
+            std::fs::write(dir.join("restored"), b"").unwrap();
+        }
+        if session.status().await.phase == "paired" && dir.join("restored").exists() {
+            std::fs::write(dir.join("reconnected"), b"").unwrap();
         }
         if dir.join("stop-take").is_file() {
             std::fs::remove_file(dir.join("stop-take")).unwrap();
@@ -66,4 +93,31 @@ fn remote_accepts_only_selected_private_subnet() {
     ] {
         assert_eq!(net.accepts(peer.parse::<SocketAddr>().unwrap()), expected);
     }
+}
+
+#[test]
+fn reconnect_sticks_to_the_approved_interface() {
+    let saved = super::trust::Saved {
+        interface: "en0".into(),
+        address: "192.168.1.14".parse().unwrap(),
+        port: 40205,
+        enabled: true,
+    };
+    let net = |name: &str, address: &str| Network {
+        name: name.to_string(),
+        address: address.parse().unwrap(),
+        mask: "255.255.255.0".parse().unwrap(),
+    };
+    let other = net("en1", "192.168.1.14");
+    assert!(super::previous_network(&saved, vec![other.clone()]).is_err());
+    let moved = net("en0", "192.168.1.26");
+    assert_eq!(
+        super::previous_network(&saved, vec![other, moved.clone()]).unwrap(),
+        moved
+    );
+    let original = net("en0", "192.168.1.14");
+    assert_eq!(
+        super::previous_network(&saved, vec![moved, original.clone()]).unwrap(),
+        original
+    );
 }

@@ -57,7 +57,10 @@ function Workspace() {
   const error = recording.error?.message || library.error || capture.error;
   const needsScreenAccess = isMac && recording.error?.code === 'screen-capture-permission';
   const pairLabel = capture.phase === 'approval' ? 'Review iPhone' :
-    capture.phase === 'inviting' ? 'Pairing…' : capture.remoteActive ? 'iPhone paired' : 'Pair iPhone';
+    capture.phase === 'inviting' ? 'Pairing…' :
+    capture.phase === 'paused' ? 'Remote paused' :
+    capture.phase === 'offline' ? 'Remote offline' :
+    capture.phase === 'waiting' ? 'iPhone remote' : capture.remoteActive ? 'iPhone paired' : 'Pair iPhone';
 
   useEffect(() => {
     const unsubscribe = listen('project-required', () => setSheet('new'));
@@ -90,7 +93,7 @@ function Workspace() {
             <FolderOpen size={17} />
           </button>
           {isMac && <button className="pair-button" onClick={onPair}
-            disabled={!capture.remoteActive && (locked || !currentProject)}>
+            disabled={!capture.remoteActive && (locked || (!currentProject && (!capture.phase || capture.phase === 'closed')))}>
             <Smartphone size={16} />{pairLabel}
           </button>}
         </header>

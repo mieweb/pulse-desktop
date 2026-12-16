@@ -5,7 +5,7 @@ import type { AspectRatio } from '../types';
 export const isMac = navigator.platform.includes('Mac');
 export type RemoteStatus = {
   qr: string | null;
-  phase: 'inviting' | 'approval' | 'paired' | 'recording' | 'closed';
+  phase: 'inviting' | 'approval' | 'paired' | 'recording' | 'closed' | 'waiting' | 'paused' | 'offline';
   peer: string | null;
   message: string | null;
 };
@@ -58,7 +58,7 @@ export function useCapture() {
     };
   }, [refresh]);
   const phase = remote?.phase;
-  const remoteActive = !!phase && phase !== 'closed';
+  const remoteActive = phase === 'inviting' || phase === 'approval' || phase === 'paired' || phase === 'recording';
   const aspect = ratioOf(frame);
   const label = !frame ? 'Full screen' : aspect === 'none' ? 'Custom frame' : aspect + ' frame';
   return { frame, aspect, label, remote, phase, remoteActive, refresh, error };

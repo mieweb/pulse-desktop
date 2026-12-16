@@ -1,3 +1,4 @@
+use super::trust::{Ready, Record, Saved, Store};
 use axum::{
     body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Path, State},
@@ -13,12 +14,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::VecDeque,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
+use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
     sync::{oneshot, watch, Mutex, Semaphore},
@@ -32,8 +34,8 @@ use uuid::Uuid;
 
 const INVITE_LIFETIME: Duration = Duration::from_secs(120);
 const RECORDING_LEASE: Duration = Duration::from_secs(10);
-const IDLE_LIMIT: Duration = Duration::from_secs(30 * 60);
-const MAX_TAKES: usize = 256;
+const PHONE_PRESENT: Duration = Duration::from_secs(8);
+const RECENT_TAKE_LIMIT: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Network {
@@ -83,7 +85,9 @@ pub type Start = Arc<dyn Fn(Uuid, bool) -> Result<Box<dyn Take>, String> + Send 
 pub struct Session {
     #[cfg(test)]
     pub uri: String,
-    qr: String,
+    qr: Option<String>,
+    pub port: u16,
+    pub pin: String,
     pub network: Network,
     start: Start,
     inner: Mutex<Inner>,
@@ -94,11 +98,11 @@ struct Inner {
     invite: Option<String>,
     expires: Instant,
     pending: Option<(SocketAddr, oneshot::Sender<bool>)>,
-    token: Option<String>,
-    last_seen: Instant,
+    store: Store,
+    record: Record,
+    last_seen: Option<Instant>,
     recording: Option<(Uuid, Box<dyn Take>)>,
-    ready: Option<(Uuid, PathBuf)>,
-    completed: HashSet<Uuid>,
+    completed: VecDeque<Uuid>,
     error: Option<String>,
 }
 
@@ -116,60 +120,55 @@ fn secret() -> String {
 }
 
 pub async fn listen(network: Network, start: Start) -> Result<Arc<Session>, String> {
-    let listener = TcpListener::bind((network.address, 0))
-        .await
-        .map_err(|e| e.to_string())?;
+    open(network, start, Store::default(), false).await
+}
+
+pub async fn resume(network: Network, start: Start) -> Result<Arc<Session>, String> {
+    open(network, start, Store::default(), true).await
+}
+
+#[cfg(test)]
+pub async fn resume_for_test(
+    previous: &Session,
+    network: Network,
+    start: Start,
+) -> Result<Arc<Session>, String> {
+    let store = previous.inner.lock().await.store.clone();
+    open(network, start, store, true).await
+}
+
+async fn open(
+    network: Network,
+    start: Start,
+    store: Store,
+    resume: bool,
+) -> Result<Arc<Session>, String> {
+    let (store, saved) =
+        tokio::task::spawn_blocking(move || store.load().map(|saved| (store, saved)))
+            .await
+            .map_err(|e| e.to_string())??;
+    match (resume, saved.is_some()) {
+        (true, false) => return Err("Pair an iPhone first".into()),
+        (false, true) => return Err("Forget the current iPhone before pairing another one.".into()),
+        _ => {}
+    }
+    let preferred = saved.as_ref().map_or(0, |r| r.saved.port);
+    let listener = match TcpListener::bind((network.address, preferred)).await {
+        Err(e) if preferred != 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+            TcpListener::bind((network.address, 0)).await
+        }
+        result => result,
+    }
+    .map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let keypair = rcgen::generate_simple_self_signed(vec![network.address.to_string()])
-        .map_err(|e| e.to_string())?;
-    let cert = keypair.cert.der().clone();
-    let pin = format!("{:x}", Sha256::digest(&cert));
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert],
-            PrivatePkcs8KeyDer::from(keypair.key_pair.serialize_der()).into(),
-        )
-        .map_err(|e| e.to_string())?;
-    let tls = TlsAcceptor::from(Arc::new(config));
-    let invite = secret();
-    let now = Instant::now();
-    let (closing, mut closed) = watch::channel(false);
-    let uri = format!(
-        "pulsecam://desktop?host={}&port={port}&pin={pin}&invite={invite}",
-        network.address
-    );
-    let qr = QrCode::new(uri.as_bytes())
-        .map_err(|e| e.to_string())?
-        .render::<svg::Color>()
-        .min_dimensions(248, 248)
-        .build();
-    let session = Arc::new(Session {
-        #[cfg(test)]
-        uri,
-        qr,
-        network,
-        start,
-        closing,
-        inner: Mutex::new(Inner {
-            invite: Some(invite),
-            expires: now + INVITE_LIFETIME,
-            pending: None,
-            token: None,
-            last_seen: now,
-            recording: None,
-            ready: None,
-            completed: HashSet::new(),
-            error: None,
-        }),
-    });
+    let (session, tls) = prepare(network, port, start, store, saved).await?;
+    let mut closed = session.closing.subscribe();
     let routes = Router::new()
         .route("/pair", post(pair))
         .route("/start", post(start_take))
         .route("/stop", post(stop_take))
         .route("/heartbeat", post(heartbeat))
+        .route("/probe", post(probe))
         .route("/ack", post(ack))
         .route("/clips/{id}", get(clip))
         .route("/disconnect", post(disconnect))
@@ -182,7 +181,11 @@ pub async fn listen(network: Network, start: Start) -> Result<Arc<Session>, Stri
             tokio::select! {
                 _ = closed.changed() => break,
                 incoming = listener.accept() => {
-                    let Ok((socket, addr)) = incoming else { break };
+                    let Ok((socket, addr)) = incoming else {
+                        // A dead listener must be reopened with the saved pairing.
+                        serve.close().await;
+                        break;
+                    };
                     if !serve.network.accepts(addr) { continue }
                     let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
                     let tls = tls.clone();
@@ -221,13 +224,16 @@ pub async fn listen(network: Network, start: Start) -> Result<Arc<Session>, Stri
                 break;
             }
             let mut state = safety.inner.lock().await;
-            if state.recording.is_some() && state.last_seen.elapsed() >= RECORDING_LEASE {
+            if state.recording.is_some()
+                && state
+                    .last_seen
+                    .is_none_or(|last| last.elapsed() >= RECORDING_LEASE)
+            {
                 if let Err(e) = finish(&mut state).await {
                     state.error = Some(e)
                 }
             }
-            let expired = state.token.is_none() && Instant::now() >= state.expires;
-            if expired || state.last_seen.elapsed() >= IDLE_LIMIT {
+            if state.record.verifier.is_none() && Instant::now() >= state.expires {
                 drop(state);
                 safety.close().await;
                 break;
@@ -237,9 +243,120 @@ pub async fn listen(network: Network, start: Start) -> Result<Arc<Session>, Stri
     Ok(session)
 }
 
+// Called after binding. Reopening the listener rotates its generation, but preserves
+// the exact TLS certificate pinned by the phone, even when DHCP assigns a new IP.
+async fn prepare(
+    network: Network,
+    port: u16,
+    start: Start,
+    store: Store,
+    saved: Option<Record>,
+) -> Result<(Arc<Session>, TlsAcceptor), String> {
+    let endpoint = Saved {
+        interface: network.name.clone(),
+        address: network.address,
+        port,
+        enabled: true,
+    };
+    let previous = saved.as_ref().map(|record| record.generation);
+    let record = match saved {
+        Some(restored) => Record {
+            generation: Uuid::new_v4(),
+            saved: endpoint,
+            ..restored
+        },
+        None => {
+            let keypair = rcgen::generate_simple_self_signed(vec![network.address.to_string()])
+                .map_err(|e| e.to_string())?;
+            Record {
+                generation: Uuid::new_v4(),
+                saved: endpoint,
+                certificate: keypair.cert.der().to_vec(),
+                private_key: keypair.key_pair.serialize_der(),
+                verifier: None,
+                ready: None,
+                acknowledged: None,
+            }
+        }
+    };
+    let pin = format!("{:x}", Sha256::digest(&record.certificate));
+    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![record.certificate.clone().into()],
+            PrivatePkcs8KeyDer::from(record.private_key.clone()).into(),
+        )
+        .map_err(|e| e.to_string())?;
+    let tls = TlsAcceptor::from(Arc::new(config));
+    let invite = previous.is_none().then(secret);
+    let uri = invite.as_ref().map(|invite| {
+        format!(
+            "pulsecam://desktop?host={}&port={port}&pin={pin}&invite={invite}",
+            network.address
+        )
+    });
+    let qr = uri
+        .as_ref()
+        .map(|uri| {
+            QrCode::new(uri.as_bytes())
+                .map(|code| code.render::<svg::Color>().min_dimensions(248, 248).build())
+                .map_err(|e| e.to_string())
+        })
+        .transpose()?;
+    let (closing, _) = watch::channel(false);
+    let mut inner = Inner {
+        invite,
+        expires: Instant::now() + INVITE_LIFETIME,
+        pending: None,
+        store,
+        completed: record.acknowledged.into_iter().collect(),
+        record,
+        last_seen: None,
+        recording: None,
+        error: None,
+    };
+    if previous.is_some() {
+        inner.persist(previous).await?;
+    }
+    let session = Arc::new(Session {
+        #[cfg(test)]
+        uri: uri.unwrap_or_default(),
+        qr,
+        port,
+        pin,
+        network,
+        start,
+        closing,
+        inner: Mutex::new(inner),
+    });
+    Ok((session, tls))
+}
+
+impl Inner {
+    async fn persist(&mut self, previous: Option<Uuid>) -> Result<(), String> {
+        let store = self.store.clone();
+        let record = self.record.clone();
+        tokio::task::spawn_blocking(move || store.save(&record, previous))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    fn waiting(&self) -> bool {
+        self.record.verifier.is_some()
+            && self.recording.is_none()
+            && self.last_seen.is_none_or(|t| t.elapsed() >= PHONE_PRESENT)
+    }
+}
+
 impl Session {
     pub fn closed(&self) -> bool {
         *self.closing.borrow()
+    }
+
+    pub fn busy(&self) -> bool {
+        !self.closed() && self.inner.try_lock().map_or(true, |state| !state.waiting())
     }
 
     pub async fn status(&self) -> Status {
@@ -250,14 +367,20 @@ impl Session {
             "approval"
         } else if state.recording.is_some() {
             "recording"
-        } else if state.token.is_some() {
+        } else if state.waiting() {
+            "waiting"
+        } else if state.record.verifier.is_some() {
             "paired"
         } else {
             "inviting"
         };
         Status {
             phase,
-            qr: (phase == "inviting" && state.invite.is_some()).then(|| self.qr.clone()),
+            qr: self
+                .qr
+                .as_ref()
+                .filter(|_| phase == "inviting" && state.invite.is_some())
+                .cloned(),
             peer: state
                 .pending
                 .as_ref()
@@ -280,16 +403,14 @@ impl Session {
     }
 
     pub async fn close(&self) {
-        self.closing.send_replace(true);
         let mut state = self.inner.lock().await;
-        state.token = None;
         state.invite = None;
         state.pending.take();
-        if state.recording.is_some() {
-            if let Err(e) = finish(&mut state).await {
-                state.error = Some(e)
-            }
+        if let Err(e) = finish(&mut state).await {
+            state.error = Some(e);
         }
+        // Resume must not read the old record until an in-flight take is recoverable.
+        self.closing.send_replace(true);
     }
 }
 
@@ -299,6 +420,16 @@ fn fail(status: StatusCode, message: impl Into<String>) -> (StatusCode, Json<Val
 }
 fn ok() -> ApiResult {
     Ok(Json(json!({"ok": true})).into_response())
+}
+
+// The HTTP client can leave while the Mac is saving a credential or a take.
+// Complete those operations so the next connection observes a consistent result.
+async fn complete(
+    operation: impl std::future::Future<Output = ApiResult> + Send + 'static,
+) -> ApiResult {
+    tokio::spawn(operation)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
 #[derive(Deserialize)]
@@ -315,7 +446,10 @@ async fn pair(
         let mut state = session.inner.lock().await;
         if session.closed()
             || Instant::now() >= state.expires
-            || state.invite.as_ref() != Some(&body.invite)
+            || !state
+                .invite
+                .as_ref()
+                .is_some_and(|invite| bool::from(invite.as_bytes().ct_eq(body.invite.as_bytes())))
         {
             return Err(fail(StatusCode::UNAUTHORIZED, "Request a new pairing code"));
         }
@@ -334,14 +468,24 @@ async fn pair(
             "Pairing was not approved on the Mac",
         ));
     }
+    complete(complete_pairing(session)).await
+}
+
+async fn complete_pairing(session: Arc<Session>) -> ApiResult {
     let mut state = session.inner.lock().await;
     if session.closed() {
         return Err(fail(StatusCode::GONE, "Pairing ended"));
     }
     let token = secret();
-    state.token = Some(token.clone());
-    state.last_seen = Instant::now();
-    Ok(Json(json!({"token": token})).into_response())
+    state.record.verifier = Some(Sha256::digest(token.as_bytes()).into());
+    if let Err(message) = state.persist(None).await {
+        state.record.verifier = None;
+        state.error = Some(message.clone());
+        session.closing.send_replace(true);
+        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, message));
+    }
+    state.last_seen = Some(Instant::now());
+    Ok(Json(json!({"token": token, "version": 1})).into_response())
 }
 
 async fn authorized<'a>(
@@ -353,10 +497,19 @@ async fn authorized<'a>(
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
-    if session.closed() || state.token.is_none() || state.token.as_deref() != presented {
+    let verified = state
+        .record
+        .verifier
+        .zip(presented)
+        .is_some_and(|(verifier, token)| {
+            bool::from(verifier.ct_eq(&Sha256::digest(token.as_bytes())[..]))
+        });
+    if session.closed() || !verified {
         return Err(fail(StatusCode::UNAUTHORIZED, "Pair with this Mac again"));
     }
-    state.last_seen = Instant::now();
+    if state.recording.is_none() {
+        state.last_seen = Some(Instant::now());
+    }
     Ok(state)
 }
 
@@ -373,10 +526,7 @@ async fn start_take(
     headers: HeaderMap,
     Json(id): Json<TakeId>,
 ) -> ApiResult {
-    // Once accepted, finish the state transition even if the phone loses its HTTP response.
-    tokio::spawn(async move { start_take_inner(session, headers, id).await })
-        .await
-        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    complete(start_take_inner(session, headers, id)).await
 }
 
 async fn start_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId) -> ApiResult {
@@ -390,14 +540,10 @@ async fn start_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId)
     {
         return ok();
     }
-    if state.recording.is_some()
-        || state.ready.is_some()
-        || state.completed.contains(&id)
-        || state.completed.len() >= MAX_TAKES
-    {
+    if state.recording.is_some() || state.record.ready.is_some() || state.completed.contains(&id) {
         return Err(fail(
             StatusCode::CONFLICT,
-            "Finish the previous take or open a new pairing session",
+            "Finish the previous take before starting another",
         ));
     }
     let capture = session.start.clone();
@@ -408,7 +554,7 @@ async fn start_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId)
     match result {
         Ok(recorder) => {
             state.recording = Some((id, recorder));
-            state.last_seen = Instant::now();
+            state.last_seen = Some(Instant::now());
             state.error = None;
             ok()
         }
@@ -421,10 +567,11 @@ async fn start_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId)
 
 async fn finish(state: &mut Inner) -> Result<(), String> {
     if let Some((id, recorder)) = state.recording.take() {
-        let path = tokio::task::spawn_blocking(move || recorder.finish())
+        let ready = tokio::task::spawn_blocking(move || Ready::completed(id, recorder.finish()?))
             .await
             .map_err(|e| e.to_string())??;
-        state.ready = Some((id, path));
+        state.record.ready = Some(ready);
+        state.persist(Some(state.record.generation)).await?;
     }
     Ok(())
 }
@@ -434,18 +581,16 @@ async fn stop_take(
     headers: HeaderMap,
     Json(id): Json<TakeId>,
 ) -> ApiResult {
-    // Once accepted, finish the state transition even if the phone loses its HTTP response.
-    tokio::spawn(async move { stop_take_inner(session, headers, id).await })
-        .await
-        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    complete(stop_take_inner(session, headers, id)).await
 }
 
 async fn stop_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId) -> ApiResult {
     let mut state = authorized(&session, &headers).await?;
     if state
+        .record
         .ready
         .as_ref()
-        .is_some_and(|(take, _)| *take == id.take_id)
+        .is_some_and(|take| take.id == id.take_id)
         || state.completed.contains(&id.take_id)
     {
         return ok();
@@ -455,7 +600,7 @@ async fn stop_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId) 
         .as_ref()
         .is_some_and(|(take, _)| *take == id.take_id)
     {
-        return Err(fail(StatusCode::CONFLICT, "This take is not recording"));
+        return Err(fail(StatusCode::NOT_FOUND, "This take is not recording"));
     }
     finish(&mut state)
         .await
@@ -463,9 +608,17 @@ async fn stop_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId) 
     ok()
 }
 
+// Transfer recovery may repeat while a Stop request was lost. It must
+// not extend a recording lease without the active phone shutter.
+async fn probe(State(session): State<Arc<Session>>, headers: HeaderMap) -> ApiResult {
+    drop(authorized(&session, &headers).await?);
+    ok()
+}
+
 async fn heartbeat(State(session): State<Arc<Session>>, headers: HeaderMap) -> ApiResult {
-    let state = authorized(&session, &headers).await?;
-    let ready = state.ready.as_ref().map(|(id, _)| id);
+    let mut state = authorized(&session, &headers).await?;
+    state.last_seen = Some(Instant::now());
+    let ready = state.record.ready.as_ref().map(|take| take.id);
     Ok(Json(json!({"ok": true, "readyTakeId": ready})).into_response())
 }
 
@@ -474,23 +627,18 @@ async fn clip(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult {
-    let path = {
-        let state = authorized(&session, &headers).await?;
-        state
-            .ready
-            .as_ref()
-            .filter(|(take, _)| *take == id)
-            .map(|(_, p)| p.clone())
-            .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Take unavailable"))?
-    };
-    let file = tokio::fs::File::open(path)
+    let ready = authorized(&session, &headers)
+        .await?
+        .record
+        .ready
+        .as_ref()
+        .filter(|take| take.id == id)
+        .cloned()
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Take unavailable"))?;
+    let (file, length) = ready
+        .open()
         .await
-        .map_err(|_| fail(StatusCode::NOT_FOUND, "Clip unavailable"))?;
-    let length = file
-        .metadata()
-        .await
-        .map_err(|_| fail(StatusCode::NOT_FOUND, "Clip unavailable"))?
-        .len();
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Clip unavailable"))?;
     Ok((
         [
             (header::CONTENT_TYPE, "video/mp4".to_string()),
@@ -507,25 +655,54 @@ async fn ack(
     headers: HeaderMap,
     Json(id): Json<TakeId>,
 ) -> ApiResult {
+    complete(ack_inner(session, headers, id)).await
+}
+
+async fn ack_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId) -> ApiResult {
     let mut state = authorized(&session, &headers).await?;
     if state.completed.contains(&id.take_id) {
         return ok();
     }
     if !state
+        .record
         .ready
         .as_ref()
-        .is_some_and(|(take, _)| *take == id.take_id)
+        .is_some_and(|take| take.id == id.take_id)
     {
-        return Err(fail(StatusCode::CONFLICT, "Take unavailable"));
+        return Err(fail(StatusCode::NOT_FOUND, "Take unavailable"));
     }
-    state.ready = None;
-    state.completed.insert(id.take_id);
+    let previous = state.record.acknowledged.replace(id.take_id);
+    let ready = state.record.ready.take();
+    let generation = state.record.generation;
+    if let Err(error) = state.persist(Some(generation)).await {
+        state.record.ready = ready;
+        state.record.acknowledged = previous;
+        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, error));
+    }
+    if state.completed.len() >= RECENT_TAKE_LIMIT {
+        state.completed.pop_front();
+    }
+    state.completed.push_back(id.take_id);
     ok()
 }
 
 async fn disconnect(State(session): State<Arc<Session>>, headers: HeaderMap) -> ApiResult {
-    drop(authorized(&session, &headers).await?);
-    session.close().await;
+    complete(disconnect_inner(session, headers)).await
+}
+
+async fn disconnect_inner(session: Arc<Session>, headers: HeaderMap) -> ApiResult {
+    let mut state = authorized(&session, &headers).await?;
+    if let Err(error) = finish(&mut state).await {
+        // A failed capture must not prevent the phone from revoking its access.
+        state.error = Some(error);
+    }
+    let store = state.store.clone();
+    let generation = state.record.generation;
+    tokio::task::spawn_blocking(move || store.delete(Some(generation)))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    session.closing.send_replace(true);
     ok()
 }
 
@@ -534,45 +711,23 @@ mod contract_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct Saved;
-    impl Take for Saved {
+    struct Fixture(PathBuf);
+    impl Take for Fixture {
         fn finish(self: Box<Self>) -> Result<PathBuf, String> {
-            Ok(PathBuf::from("fixture.mp4"))
+            Ok(self.0)
         }
     }
 
-    #[tokio::test]
-    async fn only_approved_pair_can_make_one_take_and_retries_do_not_recapture() {
-        let starts = Arc::new(AtomicUsize::new(0));
-        let count = starts.clone();
-        let now = Instant::now();
-        let (closing, _) = watch::channel(false);
-        let session = Arc::new(Session {
-            uri: String::new(),
-            qr: String::new(),
-            network: Network {
-                name: "en0".into(),
-                address: Ipv4Addr::new(10, 1, 1, 2),
-                mask: Ipv4Addr::new(255, 255, 255, 0),
-            },
-            start: Arc::new(move |_, phone_mic| {
-                assert!(phone_mic);
-                count.fetch_add(1, Ordering::SeqCst);
-                Ok(Box::new(Saved))
-            }),
-            closing,
-            inner: Mutex::new(Inner {
-                invite: Some("invitation".into()),
-                expires: now + INVITE_LIFETIME,
-                pending: None,
-                token: None,
-                last_seen: now,
-                recording: None,
-                ready: None,
-                completed: HashSet::new(),
-                error: None,
-            }),
-        });
+    fn network() -> Network {
+        Network {
+            name: "en0".into(),
+            address: Ipv4Addr::new(10, 1, 1, 2),
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+        }
+    }
+
+    async fn approve(session: &Arc<Session>) -> HeaderMap {
+        let invitation = session.inner.lock().await.invite.clone().unwrap();
         let peer = ConnectInfo("10.1.1.3:4321".parse().unwrap());
         let invalid = pair(
             State(session.clone()),
@@ -583,23 +738,15 @@ mod contract_tests {
         )
         .await;
         assert_eq!(invalid.unwrap_err().0, StatusCode::UNAUTHORIZED);
-        let id = Uuid::new_v4();
-        let take = || TakeId {
-            take_id: id,
-            phone_mic: true,
-        };
-        assert_eq!(
-            start_take_inner(session.clone(), HeaderMap::new(), take())
-                .await
-                .unwrap_err()
-                .0,
-            StatusCode::UNAUTHORIZED
-        );
+        let store = session.inner.lock().await.store.clone();
+        assert!(store.load().unwrap().is_none());
+        assert_eq!(session.status().await.phase, "inviting");
+        assert!(session.status().await.qr.is_some());
         let approval = tokio::spawn(pair(
             State(session.clone()),
             peer,
             Json(Invitation {
-                invite: "invitation".into(),
+                invite: invitation.clone(),
             }),
         ));
         for _ in 0..100 {
@@ -623,11 +770,126 @@ mod contract_tests {
             State(session.clone()),
             peer,
             Json(Invitation {
-                invite: "invitation".into(),
+                invite: invitation.clone(),
             }),
         )
         .await;
         assert_eq!(replay.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        assert_eq!(json["version"], 1);
+        let bytes = serde_json::to_string(&store.load().unwrap().unwrap()).unwrap();
+        assert!(!bytes.contains(json["token"].as_str().unwrap()));
+        assert!(!bytes.contains(&invitation));
+        assert_eq!(session.status().await.phase, "paired");
+        headers
+    }
+
+    #[tokio::test]
+    async fn saved_pair_reconnects_without_invite_and_can_be_revoked() {
+        let store = Store::default();
+        let start: Start = Arc::new(|_, _| panic!("A heartbeat must not operate the recorder"));
+        let (initial, _) = prepare(network(), 5555, start.clone(), store.clone(), None)
+            .await
+            .unwrap();
+        let headers = approve(&initial).await;
+        let initial_generation = store.load().unwrap().unwrap().generation;
+        let invitation = initial.uri.clone();
+        initial.close().await;
+        store.pause().unwrap();
+        assert!(!store.load().unwrap().unwrap().saved.enabled);
+        let mut changed = network();
+        changed.address = Ipv4Addr::new(10, 1, 1, 7);
+        let (current, _) = prepare(changed, 5556, start, store.clone(), store.load().unwrap())
+            .await
+            .unwrap();
+        assert!(current.uri.is_empty() && !invitation.is_empty());
+        assert_eq!(initial.pin, current.pin);
+        assert!(current.status().await.qr.is_none());
+        assert_eq!(current.status().await.phase, "waiting");
+        assert!(!current.busy());
+        assert!(store.delete(Some(initial_generation)).is_err());
+        let saved = store.load().unwrap().unwrap().saved;
+        assert!(saved.enabled);
+        assert_eq!(saved.port, 5556);
+        assert_eq!(saved.address, current.network.address);
+        let mut wrong = HeaderMap::new();
+        wrong.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", secret()).parse().unwrap(),
+        );
+        assert_eq!(
+            heartbeat(State(current.clone()), wrong)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(!current.busy());
+        heartbeat(State(current.clone()), headers.clone())
+            .await
+            .unwrap();
+        assert!(current.busy());
+        current.inner.lock().await.last_seen = Some(Instant::now() - PHONE_PRESENT);
+        assert_eq!(current.status().await.phase, "waiting");
+        assert!(!current.busy());
+        let missing = || TakeId {
+            take_id: Uuid::new_v4(),
+            phone_mic: false,
+        };
+        assert_eq!(
+            stop_take_inner(current.clone(), headers.clone(), missing())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            ack(State(current.clone()), headers.clone(), Json(missing()))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        disconnect(State(current.clone()), headers.clone())
+            .await
+            .unwrap();
+        assert!(current.closed());
+        assert!(store.load().unwrap().is_none());
+        assert_eq!(
+            heartbeat(State(current), headers).await.unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn only_approved_pair_can_make_one_take_and_retries_do_not_recapture() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let count = starts.clone();
+        let network = network();
+        let path = std::env::temp_dir().join(format!("remote-{}.mp4", Uuid::new_v4()));
+        std::fs::write(&path, b"synthetic take").unwrap();
+        let file = path.clone();
+        let start: Start = Arc::new(move |_, phone_mic| {
+            assert!(phone_mic);
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(Fixture(file.clone())))
+        });
+        let store = Store::default();
+        let (session, _) = prepare(network.clone(), 5555, start.clone(), store.clone(), None)
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let take = || TakeId {
+            take_id: id,
+            phone_mic: true,
+        };
+        assert_eq!(
+            start_take_inner(session.clone(), HeaderMap::new(), take())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let headers = approve(&session).await;
         start_take_inner(session.clone(), headers.clone(), take())
             .await
             .unwrap();
@@ -635,6 +897,16 @@ mod contract_tests {
             .await
             .unwrap();
         assert_eq!(starts.load(Ordering::SeqCst), 1);
+        let expired = Instant::now() - RECORDING_LEASE;
+        session.inner.lock().await.last_seen = Some(expired);
+        probe(State(session.clone()), headers.clone())
+            .await
+            .unwrap();
+        assert_eq!(session.inner.lock().await.last_seen, Some(expired));
+        heartbeat(State(session.clone()), headers.clone())
+            .await
+            .unwrap();
+        assert!(session.inner.lock().await.last_seen.unwrap() > expired);
         session.stop_on_mac().await.unwrap();
         let res = heartbeat(State(session.clone()), headers.clone())
             .await
@@ -645,9 +917,43 @@ mod contract_tests {
         stop_take_inner(session.clone(), headers.clone(), take())
             .await
             .unwrap();
+        // A finished take remains downloadable after the listener and process restart.
+        let reopen = || {
+            prepare(
+                network.clone(),
+                5555,
+                start.clone(),
+                store.clone(),
+                store.load().unwrap(),
+            )
+        };
+        session.close().await;
+        let (session, _) = reopen().await.unwrap();
+        stop_take_inner(session.clone(), headers.clone(), take())
+            .await
+            .unwrap();
+        let response = clip(State(session.clone()), headers.clone(), Path(id))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"synthetic take");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        assert_eq!(
+            clip(State(session.clone()), headers.clone(), Path(id))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
         ack(State(session.clone()), headers.clone(), Json(take()))
             .await
             .unwrap();
+        // An ACK can be lost, so an already imported take remains idempotently acknowledged.
+        session.close().await;
+        let (session, _) = reopen().await.unwrap();
         ack(State(session.clone()), headers.clone(), Json(take()))
             .await
             .unwrap();
@@ -663,5 +969,6 @@ mod contract_tests {
             heartbeat(State(session), headers).await.unwrap_err().0,
             StatusCode::UNAUTHORIZED
         );
+        std::fs::remove_file(path).unwrap();
     }
 }

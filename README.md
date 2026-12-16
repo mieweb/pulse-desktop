@@ -76,13 +76,30 @@ verify the new signature first. To remove the stale Screen Recording entry for P
 
 1. Open a project, move the Mac window to the display you want to capture and choose **Pair iPhone**.
    Use **Choose 9:16 frame** to draw the capture area.
-2. Select the Wi-Fi or Ethernet interface and choose **Show QR code**. This opens the local listener.
-   Scan the code with iPhone Camera and approve the request on the Mac. Both devices need to be on
-   the same directly connected subnet.
+2. Select the Wi-Fi or Ethernet interface and choose **Show QR code**. In the desired copy of
+   Pulse Cam, open **New project → Desktop remote → Scan Mac QR code**. Scan within two minutes,
+   tap **Pair with Mac** and choose **Approve iPhone** on the Mac. Both devices must be on
+   the same directly connected private IPv4 subnet.
 3. Hold the shutter in Pulse Cam and release to finish a take. The Mac microphone setting applies
    unless you choose iPhone narration in Pulse Cam. The recorder excludes Pulse's own windows.
-4. Use **Stop take** on the Mac if needed. Open **iPhone paired** to reframe or disconnect.
-   Closing the sheet keeps the session active. Disconnecting restores the Mac shutter and shortcut.
+4. Use **Stop take** on the Mac if needed. Closing Desktop remote on the phone keeps the pairing.
+   Once the phone stops checking in, the local shutter and shortcut are available again.
+5. Reopen **Desktop remote** to reconnect automatically after either app restarts. Choose a 9:16
+   frame if needed. A pending transfer can be retried while its original video remains in place.
+
+### Remembering an iPhone
+
+After approval, Pulse Desktop remembers one iPhone. The Mac Keychain holds the TLS identity,
+a hash of the phone token, the selected network and the pending transfer record. Pulse Cam
+keeps its token and the certificate fingerprint in the iPhone Keychain. While enabled, Pulse
+Desktop listens on the selected interface when the app is open and advertises a local
+`_pulsecam-ptt._tcp` service. Pulse Cam can find a changed address or port using Bonjour and
+checks the saved certificate before authenticating. A connection never starts a recording by itself.
+
+Open **iPhone remote** or **iPhone paired** to **Pause remote** without losing the pairing.
+Use **Resume remote** to re-enable it or change networks. Choose **Forget iPhone** to revoke
+access, or **Forget Mac** on the connected phone. When forgetting offline, remove the pairing
+on both devices. Temporary pairings from previous builds require one new scan.
 
 ## Review clips
 

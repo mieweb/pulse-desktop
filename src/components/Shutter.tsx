@@ -50,7 +50,8 @@ export function Shutter({ capture, status, disabled, onPair, onError }: ShutterP
     };
   }, [release]);
 
-  if (remoteActive) {
+  // A returning phone must not replace the button that owns a local press.
+  if (remoteActive && !pressed && status !== 'recording' && status !== 'saving') {
     const recording = phase === 'recording';
     const needsFrame = phase === 'paired' && aspect !== '9:16';
     const label = recording ? 'Stop take' : needsFrame ? 'Choose 9:16 frame' : phase === 'paired'

@@ -4,6 +4,10 @@
 <dict>
     <key>NSMicrophoneUsageDescription</key>
     <string>Record narration during a screen take when the Mac microphone is enabled.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_pulsecam-ptt._tcp</string>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Connect with your paired Pulse Cam phone to control a take and transfer its clip.</string>
 </dict>

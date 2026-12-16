@@ -34,6 +34,10 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             remote::remote_close,
             #[cfg(target_os = "macos")]
+            remote::remote_pause,
+            #[cfg(target_os = "macos")]
+            remote::remote_forget,
+            #[cfg(target_os = "macos")]
             remote::remote_stop_take,
             #[cfg(target_os = "macos")]
             thumbnails::clip_thumbnail,

@@ -103,7 +103,7 @@ fn press_shutter(app: &AppHandle, input: ShutterInput) -> Result<(), String> {
         let mut shutter = LOCAL_SHUTTER.lock().unwrap();
         #[cfg(target_os = "macos")]
         if crate::remote::active() {
-            return Err("Disconnect the phone remote before recording on the Mac.".into());
+            return Err("Close Desktop remote on the iPhone or pause the remote on the Mac.".into());
         }
         if IS_INITIALIZING.load(Ordering::SeqCst) {
             return Err("Wait for screen capture to be ready.".into());
