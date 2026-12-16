@@ -1,15 +1,23 @@
 use super::server::*;
+use screen_capture::AudioSource;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
-struct Fixture(PathBuf);
+struct Fixture(PathBuf, AudioSource);
 impl Take for Fixture {
+    fn audio_source(&self) -> AudioSource {
+        self.1
+    }
+
     fn finish(self: Box<Self>) -> Result<PathBuf, String> {
         Ok(self.0)
     }
 }
 
 /// Exercise the actual TLS listener, approval, take lifecycle and streaming using synthetic media.
-/// PULSE_REMOTE_TEST_DIR must be a private, freshly-created directory containing fixture.mp4.
+/// PULSE_REMOTE_TEST_DIR must be a private, fresh directory containing fixture.mp4.
+/// Supply preview.jpg for preview requests, or omit it to test the unavailable state.
+/// An optional audio-source file controls reported settings (microphone, system or off).
+/// The synthetic MP4 is always returned unchanged.
 /// Pair from invitation.txt, create approve for Mac approval, and create restart
 /// to test a port change without a new QR. Forget the Mac or create done to stop.
 #[tokio::test(flavor = "multi_thread")]
@@ -30,7 +38,31 @@ async fn synthetic_phone_session() {
                 .is_none_or(|ip| ip == &n.address.to_string())
         })
         .unwrap();
-    let capture: Start = Arc::new(move |_, _| Ok(Box::new(Fixture(fixture.clone()))));
+    let preview = dir.join("preview.jpg");
+    let source_file = dir.join("audio-source");
+    let audio_source = Arc::new(move || {
+        match std::fs::read_to_string(&source_file)
+            .unwrap_or_default()
+            .trim()
+        {
+            "system" => AudioSource::System,
+            "off" => AudioSource::Off,
+            _ => AudioSource::Microphone,
+        }
+    });
+    let take_source = audio_source.clone();
+    let capture = Capture {
+        start: Arc::new(move |_, phone_mic| {
+            let source = if phone_mic {
+                AudioSource::Off
+            } else {
+                take_source()
+            };
+            Ok(Box::new(Fixture(fixture.clone(), source)))
+        }),
+        audio_source,
+        preview: Arc::new(move || std::fs::read(&preview).map_err(|_| "No preview fixture".into())),
+    };
     let mut session = listen(net.clone(), capture.clone()).await.unwrap();
     let mut advertisement = None;
     std::fs::write(dir.join("invitation.txt"), &session.uri).unwrap();
@@ -50,9 +82,21 @@ async fn synthetic_phone_session() {
             drop(advertisement.take());
             // Occupy the old address so recovery must use the remembered pin
             // and Bonjour. No camera, microphone or production Keychain is used.
-            let old = tokio::net::TcpListener::bind((net.address, previous.port))
-                .await
-                .ok();
+            // close() signals the serving task. Wait for it to drop the listener
+            // before occupying the port so resume cannot race us and reuse it.
+            let old = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match tokio::net::TcpListener::bind((net.address, previous.port)).await {
+                        Ok(listener) => break listener,
+                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(e) => panic!("Cannot reserve previous port: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("The previous listener did not stop");
             session = resume_for_test(&previous, net.clone(), capture.clone())
                 .await
                 .unwrap();
@@ -75,6 +119,22 @@ async fn synthetic_phone_session() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     session.close().await;
+}
+
+#[test]
+fn only_the_source_category_reaches_the_phone() {
+    for (enabled, device, expected) in [
+        (false, Some(screen_capture::SYSTEM_AUDIO_ID), "off"),
+        (false, None, "off"),
+        (true, Some(screen_capture::SYSTEM_AUDIO_ID), "system"),
+        (true, None, "microphone"),
+        (true, Some("private-device-identifier"), "microphone"),
+    ] {
+        assert_eq!(
+            serde_json::json!(AudioSource::selected(enabled, device)),
+            expected
+        );
+    }
 }
 
 #[test]

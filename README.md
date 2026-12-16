@@ -43,21 +43,30 @@ To exercise native capture on a logged-in Mac with an awake display, run
 `crates/screen-capture/tests/macos-region.sh` from a terminal with screen recording permission.
 This check uses Xcode, Python 3, FFmpeg and ffprobe. It records a generated color pattern, decodes
 the resulting MP4, and checks the off-center crop, frame proportions and duration of a static take.
+On macOS 14 and later it also verifies the same crop in the 270 × 480 preview before and during
+recording. All capture in the check is restricted to the test window.
 Run `crates/screen-capture/tests/macos-microphone.sh` with the same tools to check audio sample
-timing, synchronization and decoded AAC tone quality. It uses generated audio and needs no capture
-permissions.
+timing, synchronization and decoded AAC tone quality. On macOS 13 and later it also exercises
+the ScreenCaptureKit audio callback with separate left and right tones. These tests use generated
+audio and need no capture permissions.
 
 ## Record on the Mac
 
 Choose **New project** or select an existing project in the sidebar. The capture bar shows the
-current frame and microphone. Open **Full screen** to select a portrait, landscape or freeform area.
+current frame and audio source. Open **Full screen** to select a portrait, landscape or freeform area.
 Drag within an existing frame to move it, draw a new one to resize, or press Escape to cancel.
 The size shown is in display points. The saved file uses the display's pixel scale.
-Use **Mic on** or **Mic off** to toggle audio. The adjacent arrow opens **Microphone**.
-**System default** follows the Mac input at the start of each take. Choose a specific microphone
-to use it for this session without changing the system default. If that microphone disconnects,
-reconnect it or choose another input. Pulse requests 48 kHz mono, 16-bit PCM from AVFoundation
-before encoding the microphone track as AAC.
+Use **Mic on** or **Mic off** to toggle recording audio. The adjacent arrow opens
+**Audio settings**. Choose an **Audio source** for this session.
+
+- **Default microphone** follows the Mac input at the start of each take. You can choose a
+  specific microphone without changing your Mac’s default. Reconnect a missing microphone or
+  choose another input. Pulse requests 48 kHz mono, 16-bit PCM from AVFoundation.
+- **Mac system audio** on macOS 13 or later captures sound from other apps across the Mac,
+  including apps outside the selected region. It excludes Pulse Desktop and leaves the
+  microphone off. **System on** and **System off** toggle the selected source.
+  This choice applies to local and paired recordings until you switch sources or quit.
+  After restarting Pulse, the default microphone is selected again.
 
 If Pulse needs permission, click **Open System Settings** in the notice. Enable **pulse-desktop.app**
 in **Privacy & Security → Screen & System Audio Recording**, then reopen Pulse and check the frame.
@@ -80,12 +89,23 @@ verify the new signature first. To remove the stale Screen Recording entry for P
    Pulse Cam, open **New project → Desktop remote → Scan Mac QR code**. Scan within two minutes,
    tap **Pair with Mac** and choose **Approve iPhone** on the Mac. Both devices must be on
    the same directly connected private IPv4 subnet.
-3. Hold the shutter in Pulse Cam and release to finish a take. The Mac microphone setting applies
-   unless you choose iPhone narration in Pulse Cam. The recorder excludes Pulse's own windows.
+3. In a project on the paired iPhone, tap **+ → Mac display**. Check the selected frame in the
+   preview. Hold the shutter and release to add the recording to the project. The Mac audio
+   setting applies unless you choose the iPhone microphone. In that mode the Mac saves a silent
+   video and the iPhone adds your voice to the project copy. Pulse excludes its own Mac windows.
 4. Use **Stop take** on the Mac if needed. Closing Desktop remote on the phone keeps the pairing.
    Once the phone stops checking in, the local shutter and shortcut are available again.
 5. Reopen **Desktop remote** to reconnect automatically after either app restarts. Choose a 9:16
    frame if needed. A pending transfer can be retried while its original video remains in place.
+
+### Live preview
+
+With macOS 14 or later and Screen Recording access, the approved phone can request a preview of
+the selected 9:16 frame before and during a take. **Live on iPhone** indicates recent preview
+activity. Click it and choose **Pause remote** to stop sharing. During a take, choose **Stop take**
+first. Preview frames are silent, low-resolution JPEGs generated on demand and kept in memory.
+The Mac sends the full MP4 separately when you finish recording. Earlier macOS versions can
+record without a preview.
 
 ### Remembering an iPhone
 

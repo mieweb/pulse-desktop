@@ -344,7 +344,7 @@ pub async fn set_audio_device(app: AppHandle, device_id: String, state: State<'_
         *device = (!device_id.is_empty()).then_some(device_id);
     }
     
-    info!("Microphone selection changed");
+    info!("Audio source changed");
     
     if let Err(error) = reinitialize_capturer_if_needed(state).await {
         let _ = events::emit_error(&app, "capture-unavailable", &error);
@@ -1525,10 +1525,11 @@ pub async fn add_timeline_entry(
         }
     };
 
-    // Get mic enabled state
+    // The timeline badge describes the microphone specifically, even with system audio enabled.
     let mic_enabled = {
-        let mic = state.mic_enabled.lock().map_err(|e| format!("Failed to lock mic enabled: {}", e))?;
-        *mic
+        let enabled = *state.mic_enabled.lock().map_err(|e| format!("Failed to lock mic enabled: {}", e))?;
+        let device = state.selected_audio_device.lock().map_err(|e| format!("Failed to lock audio source: {}", e))?;
+        screen_capture::AudioSource::selected(enabled, device.as_deref()) == screen_capture::AudioSource::Microphone
     };
 
     // Calculate checksum for the newly recorded file

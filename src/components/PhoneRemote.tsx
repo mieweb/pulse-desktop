@@ -72,9 +72,9 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
   }
   return (
     <Sheet title={remembered ? 'iPhone remote' : 'Pair iPhone'} onClose={onClose}>
-      {newPair && <p>Use the same local network on both devices. After you approve the iPhone, it can reconnect whenever Pulse Desktop is open.</p>}
+      {newPair && <p>Use the same local network on both devices. Your approved iPhone can reconnect to preview and record the selected frame while Pulse Desktop is open.</p>}
       {phase === 'paused' && <p role="status">Your iPhone is remembered. Resume to allow it to reconnect on this network.</p>}
-      {phase === 'waiting' && <p role="status">Ready for your saved iPhone. Open Desktop remote in Pulse Cam to reconnect.</p>}
+      {phase === 'waiting' && <p role="status">In a Pulse project on your iPhone, tap + and choose Mac display to preview and record this frame.</p>}
       {chooseNetwork && (
         <label>Local network
           <select value={address} disabled={busy || !networks.length} onChange={e => setAddress(e.target.value)}>
@@ -88,9 +88,13 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
         {remote?.qr && <img className="pairing-code" src={'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(remote.qr)}
           alt="Scan to pair Pulse Cam with this Mac" />}
       </>}
-      {phase === 'approval' && <p role="status">Remember the iPhone at {remote?.peer}? Approve only if you just scanned this code. This phone can control the selected frame until you pause or forget it.</p>}
-      {phase === 'paired' && <p role="status">Your iPhone is connected. Hold the shutter in Pulse Cam to record. Closing this window keeps the pairing.</p>}
-      {recording && <p role="status">Recording the selected frame.</p>}
+      {phase === 'approval' && <p role="status">Remember the iPhone at {remote?.peer}? Approve only if you just scanned this code. This phone can preview and record the selected frame until you pause or forget it.</p>}
+      {phase === 'paired' && <p role="status">{remote?.previewing
+        ? 'Your iPhone is previewing the selected frame. Choose Pause remote to stop sharing.'
+        : 'Your iPhone is connected. Hold the shutter in Pulse Cam to record.'}</p>}
+      {recording && <p role="status">{remote?.previewing
+        ? 'Recording the selected frame and sharing its preview with your iPhone.'
+        : 'Recording the selected frame.'}</p>}
       {!recording && !inviting && (
         <button className="phone-frame" disabled={busy} onClick={() => act('open_region_selector', {
           aspectRatio: '9:16', scaleToPreset: false,

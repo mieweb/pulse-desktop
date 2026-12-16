@@ -35,6 +35,107 @@
     rust_log_error([msg UTF8String]); \
 } while(0)
 
+static BOOL validSource(CGRect source, CGSize size) {
+    return !CGRectIsEmpty(source) && CGRectContainsRect((CGRect){CGPointZero, size}, source);
+}
+
+// Both paths use the exact selected display and exclude Pulse's own windows.
+static SCContentFilter *displayFilter(SCShareableContent *content, CGDirectDisplayID selectedID,
+                                      CGRect source) API_AVAILABLE(macos(12.3)) {
+    for (SCDisplay *display in content.displays) {
+        if (display.displayID != selectedID) continue;
+        if (!validSource(source, CGSizeMake(display.width, display.height))) return nil;
+        NSMutableArray *ownApps = [NSMutableArray array];
+        for (SCRunningApplication *app in content.applications) {
+            if (app.processID == NSProcessInfo.processInfo.processIdentifier) [ownApps addObject:app];
+        }
+        return [[SCContentFilter alloc] initWithDisplay:display excludingApplications:ownApps exceptingWindows:@[]];
+    }
+    return nil;
+}
+
+static SCStreamConfiguration *previewConfiguration(SCCaptureRegion region) API_AVAILABLE(macos(14.0)) {
+    if (!region.width || !region.height) return nil; // An unset sourceRect means the entire display.
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    config.sourceRect = CGRectMake(region.x, region.y, region.width, region.height);
+    // Small frames otherwise occupy only the top left of a padded screenshot.
+    config.scalesToFit = YES;
+    config.width = 270;
+    config.height = 480;
+    config.showsCursor = YES;
+    return config;
+}
+
+static NSData *previewJPEG(CGImageRef image, SCStreamConfiguration *config) API_AVAILABLE(macos(14.0)) {
+    if (!image || CGImageGetWidth(image) != config.width || CGImageGetHeight(image) != config.height) return nil;
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:image];
+    return [bitmap representationUsingType:NSBitmapImageFileTypeJPEG
+                              properties:@{ NSImageCompressionFactor: @0.65 }];
+}
+
+size_t sc_preview_jpeg(uint32_t displayID, SCCaptureRegion region, uint8_t *buffer, size_t capacity) {
+    @autoreleasepool {
+        if (@available(macOS 14.0, *)) {
+            if (!displayID || !buffer || !capacity || !CGPreflightScreenCaptureAccess()) return 0;
+            SCStreamConfiguration *config = previewConfiguration(region);
+            if (!config) return 0;
+
+            // One-shot capture has no cancellation API. A slow completion keeps
+            // the slot until it finishes, even after the caller stops waiting.
+            static dispatch_once_t once;
+            static dispatch_semaphore_t slot;
+            dispatch_once(&once, ^{ slot = dispatch_semaphore_create(1); });
+            if (dispatch_semaphore_wait(slot, DISPATCH_TIME_NOW)) return 0;
+
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            __block NSData *jpeg = nil;
+            void (^finish)(NSData *) = ^(NSData *data) {
+                jpeg = data;
+                dispatch_semaphore_signal(slot);
+                dispatch_semaphore_signal(done);
+            };
+            NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1;
+            [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
+                SCContentFilter *filter = error ? nil : displayFilter(content, displayID, config.sourceRect);
+                if (!filter || NSProcessInfo.processInfo.systemUptime >= deadline) {
+                    finish(nil);
+                    return;
+                }
+                [SCScreenshotManager captureImageWithFilter:filter configuration:config
+                    completionHandler:^(CGImageRef image, NSError *failure) {
+                        finish(failure ? nil : previewJPEG(image, config));
+                    }];
+            }];
+            if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) return 0;
+            if (!jpeg.length || jpeg.length >= capacity) return 0;
+            memcpy(buffer, jpeg.bytes, jpeg.length);
+            return jpeg.length;
+        }
+        return 0;
+    }
+}
+
+bool sc_system_audio_available(void) {
+    if (@available(macOS 13.0, *)) return true;
+    return false;
+}
+
+static void configureSystemAudio(SCStreamConfiguration *config) API_AVAILABLE(macos(13.0)) {
+    config.capturesAudio = YES;
+    config.excludesCurrentProcessAudio = YES;
+    config.sampleRate = 48000;
+    config.channelCount = 2;
+}
+
+static NSDictionary *aacSettings(SCAudioSource source) {
+    return @{
+        AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+        AVSampleRateKey: @48000,
+        AVNumberOfChannelsKey: source == SCAudioSystem ? @2 : @1,
+        AVEncoderBitRateKey: source == SCAudioSystem ? @192000 : @128000,
+    };
+}
+
 // Let AVFoundation convert the device's native PCM (including packed 24-bit
 // USB microphones) to a single, unambiguous format before handing it to AAC.
 static NSDictionary *microphonePCMSettings(void) {
@@ -74,7 +175,7 @@ API_AVAILABLE(macos(12.3))
 @property (nonatomic, assign) CMSampleBufferRef lastVideoFrame;
 @property (nonatomic, strong) dispatch_queue_t sampleQueue;
 @property (nonatomic, assign) BOOL isRecording;
-@property (nonatomic, assign) BOOL captureAudio;
+@property (nonatomic, assign) SCAudioSource audioSource;
 @property (nonatomic, assign) uint32_t fps;
 @property (nonatomic, assign) uint32_t width;
 @property (nonatomic, assign) uint32_t height;
@@ -86,7 +187,7 @@ API_AVAILABLE(macos(12.3))
                            fps:(uint32_t)f
                        quality:(uint32_t)q
                      displayID:(uint32_t)displayID
-                  captureAudio:(BOOL)captureAudio
+                   audioSource:(SCAudioSource)audioSource
                 audioDeviceID:(const char*)audioDeviceID;
 - (int32_t)start;
 - (int32_t)stop;
@@ -102,7 +203,7 @@ API_AVAILABLE(macos(12.3))
                            fps:(uint32_t)f
                        quality:(uint32_t)q
                      displayID:(uint32_t)displayID
-                  captureAudio:(BOOL)captureAudio
+                   audioSource:(SCAudioSource)audioSource
                 audioDeviceID:(const char*)audioDeviceID {
     {
         if (!CGPreflightScreenCaptureAccess()) {
@@ -114,7 +215,7 @@ API_AVAILABLE(macos(12.3))
         CGDirectDisplayID selectedID = displayID ?: CGMainDisplayID();
         CGRect localBounds = (CGRect){CGPointZero, CGDisplayBounds(selectedID).size};
         CGRect source = region ? CGRectMake(region->x, region->y, region->width, region->height) : localBounds;
-        if (CGRectIsEmpty(source) || !CGRectContainsRect(localBounds, source)) {
+        if (!validSource(source, localBounds.size)) {
             _lastError = @"The selected display or frame changed. Choose the frame again.";
             return NO;
         }
@@ -128,7 +229,11 @@ API_AVAILABLE(macos(12.3))
         _width = w;
         _height = h;
         _fps = f;
-        _captureAudio = captureAudio;
+        if (audioSource == SCAudioSystem && !sc_system_audio_available()) {
+            _lastError = @"Recording Mac system audio requires macOS 13 or later.";
+            return NO;
+        }
+        _audioSource = audioSource;
         _sampleQueue = dispatch_queue_create("com.pulse.mediaSamples", DISPATCH_QUEUE_SERIAL);
         _audioDeviceID = audioDeviceID ? [NSString stringWithUTF8String:audioDeviceID] : nil;
         _isRecording = NO;
@@ -172,16 +277,9 @@ API_AVAILABLE(macos(12.3))
         }
         
         // Add audio input if requested
-        if (captureAudio) {
-            NSDictionary *audioSettings = @{
-                AVFormatIDKey: @(kAudioFormatMPEG4AAC),
-                AVSampleRateKey: @(48000),
-                AVNumberOfChannelsKey: @(1),  // Mono
-                AVEncoderBitRateKey: @(128000)  // 128 kbps
-            };
-            
+        if (audioSource != SCAudioOff) {
             _audioInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
-                                                             outputSettings:audioSettings];
+                                                             outputSettings:aacSettings(audioSource)];
             _audioInput.expectsMediaDataInRealTime = YES;
             
             if ([_assetWriter canAddInput:_audioInput]) {
@@ -205,23 +303,13 @@ API_AVAILABLE(macos(12.3))
                 return;
             }
             
-            SCDisplay *display = nil;
-            for (SCDisplay *candidate in content.displays) {
-                if (candidate.displayID == selectedID) { display = candidate; break; }
-            }
-            if (!display) {
+            _filter = displayFilter(content, selectedID, source);
+            if (!_filter) {
                 _lastError = @"Wake or reconnect the selected display, then choose the frame again.";
                 dispatch_semaphore_signal(semaphore);
                 return;
             }
-            
-            // Create content filter for the display
-            NSMutableArray *ownApps = [NSMutableArray array];
-            for (SCRunningApplication *app in content.applications) {
-                if (app.processID == NSProcessInfo.processInfo.processIdentifier) [ownApps addObject:app];
-            }
-            _filter = [[SCContentFilter alloc] initWithDisplay:display excludingApplications:ownApps exceptingWindows:@[]];
-            
+
             // Configure stream
             _streamConfig = [[SCStreamConfiguration alloc] init];
             _streamConfig.width = _width;
@@ -231,6 +319,9 @@ API_AVAILABLE(macos(12.3))
             _streamConfig.pixelFormat = kCVPixelFormatType_32BGRA;
             _streamConfig.showsCursor = cursor;
             _streamConfig.sourceRect = source;
+            if (@available(macOS 13.0, *)) {
+                if (audioSource == SCAudioSystem) configureSystemAudio(_streamConfig);
+            }
             
             // Create stream (but don't start it yet)
             _stream = [[SCStream alloc] initWithFilter:_filter
@@ -238,13 +329,16 @@ API_AVAILABLE(macos(12.3))
                                               delegate:self];
             
             NSError *streamError = nil;
-            [_stream addStreamOutput:self
-                                type:SCStreamOutputTypeScreen
-                  sampleHandlerQueue:_sampleQueue
-                               error:&streamError];
-            
-            if (streamError) {
-                _lastError = [NSString stringWithFormat:@"Failed to add stream output: %@", streamError.localizedDescription];
+            BOOL added = [_stream addStreamOutput:self type:SCStreamOutputTypeScreen
+                                sampleHandlerQueue:_sampleQueue error:&streamError];
+            if (@available(macOS 13.0, *)) {
+                if (added && audioSource == SCAudioSystem) {
+                    added = [_stream addStreamOutput:self type:SCStreamOutputTypeAudio
+                                 sampleHandlerQueue:_sampleQueue error:&streamError];
+                }
+            }
+            if (!added) {
+                _lastError = streamError.localizedDescription ?: @"Could not add a screen or audio output.";
             } else {
                 initSuccess = YES;
                 LOG_INFO(@"✅ ScreenCaptureKit pre-initialized successfully");
@@ -278,7 +372,7 @@ API_AVAILABLE(macos(12.3))
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     __block int32_t result = 0;
     
-    if (_captureAudio) {
+    if (_audioSource == SCAudioMicrophone) {
         [self setupAudioCapture];
         if (_audioSession.inputs.count == 0 || _audioSession.outputs.count == 0) {
             _lastError = _lastError ?: @"Microphone unavailable. Check microphone access in System Settings or turn off the Mac microphone.";
@@ -339,7 +433,7 @@ API_AVAILABLE(macos(12.3))
         }
         
         [weakSelf.audioSession stopRunning];
-        // Finish after the last queued screen and microphone samples. Ending at release
+        // Finish after the last queued screen and audio samples. Ending at release
         // keeps a static screen visible for the duration of the hold.
         dispatch_async(weakSelf.sampleQueue, ^{
             weakSelf.isRecording = NO;
@@ -433,18 +527,31 @@ API_AVAILABLE(macos(12.3))
 
 // AVCaptureAudioDataOutputSampleBufferDelegate method
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
+    if (_audioSource == SCAudioMicrophone) [self appendAudio:sampleBuffer];
+}
+
+// Retain the incoming PCM format, including ScreenCaptureKit's non-interleaved Float32
+// channels. AVAssetWriter converts it to AAC on the same clock as the screen frames.
+- (void)appendAudio:(CMSampleBufferRef)sampleBuffer {
     if (!_isRecording || !_audioInput.readyForMoreMediaData || !CMSampleBufferDataIsReady(sampleBuffer)) {
         return;
     }
 
+    CMAudioFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sampleBuffer);
+    const AudioStreamBasicDescription *pcm = format ? CMAudioFormatDescriptionGetStreamBasicDescription(format) : NULL;
+    if (!pcm || pcm->mFormatID != kAudioFormatLinearPCM || pcm->mSampleRate <= 0) {
+        LOG_WARN(@"Skipping an invalid audio sample.");
+        return;
+    }
     // A single timing entry describes each PCM frame. The buffer's duration
     // already includes all its frames and would multiply the duration again.
     CMSampleTimingInfo timing;
     OSStatus status = CMSampleBufferGetSampleTimingInfo(sampleBuffer, 0, &timing);
     if (status != noErr || !CMTIME_IS_NUMERIC(timing.presentationTimeStamp)) {
-        LOG_WARN(@"Invalid microphone timing (status: %d)", status);
+        LOG_WARN(@"Invalid audio timing (status: %d)", status);
         return;
     }
+    timing.duration = CMTimeMake(1, (int32_t)pcm->mSampleRate);
     if (!_hasFirstFrame) {
         _firstFrameTime = timing.presentationTimeStamp;
         _hasFirstFrame = YES;
@@ -457,17 +564,23 @@ API_AVAILABLE(macos(12.3))
     CMSampleBufferRef adjusted = NULL;
     status = CMSampleBufferCreateCopyWithNewTiming(kCFAllocatorDefault, sampleBuffer, 1, &timing, &adjusted);
     if (status != noErr || !adjusted) {
-        LOG_ERROR(@"Could not retime microphone audio (status: %d)", status);
+        LOG_ERROR(@"Could not retime audio (status: %d)", status);
         return;
     }
     if (![_audioInput appendSampleBuffer:adjusted]) {
-        LOG_WARN(@"Could not append microphone audio: %@", _assetWriter.error);
+        LOG_WARN(@"Could not append audio: %@", _assetWriter.error);
     }
     CFRelease(adjusted);
 }
 
 // SCStreamOutput delegate method
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
+    if (@available(macOS 13.0, *)) {
+        if (type == SCStreamOutputTypeAudio && _audioSource == SCAudioSystem) {
+            [self appendAudio:sampleBuffer];
+            return;
+        }
+    }
     if (type == SCStreamOutputTypeScreen && _isRecording) {
         // Idle and transition notifications can be valid CMSampleBuffers with no image.
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
@@ -545,13 +658,13 @@ struct SCRecorder {
 API_AVAILABLE(macos(12.3))
 SCRecorder* sc_recorder_create(
     const char* output_path, const SCCaptureRegion* region, uint32_t fps, uint32_t quality,
-    uint32_t display_id, bool capture_audio, const char* audio_device_id, bool capture_cursor,
+    uint32_t display_id, SCAudioSource audio_source, const char* audio_device_id, bool capture_cursor,
     char* error, size_t error_size
 ) {
     @autoreleasepool {
         SCRecorderImpl *impl = [SCRecorderImpl new];
         if (![impl configurePath:output_path region:region cursor:capture_cursor fps:fps quality:quality
-                       displayID:display_id captureAudio:capture_audio audioDeviceID:audio_device_id]) {
+                       displayID:display_id audioSource:audio_source audioDeviceID:audio_device_id]) {
             snprintf(error, error_size, "%s", (impl.lastError ?: @"Could not prepare the recorder.").UTF8String);
             return NULL;
         }

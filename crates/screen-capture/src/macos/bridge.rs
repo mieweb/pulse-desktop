@@ -31,6 +31,8 @@ pub const SC_EVENT_ERROR: i32 = 2;
 pub const SC_EVENT_FRAME: i32 = 3;
 
 extern "C" {
+    pub fn sc_system_audio_available() -> bool;
+
     // Create a new recorder
     // Returns NULL on failure
     // audio_device_id: optional device unique ID (NULL for auto-select)
@@ -40,7 +42,7 @@ extern "C" {
         fps: u32,
         quality: u32,
         display_id: u32,
-        capture_audio: bool,
+        audio_source: crate::AudioSource,
         audio_device_id: *const c_char,
         capture_cursor: bool,
         error: *mut c_char,
@@ -163,7 +165,7 @@ impl ScreenCaptureRecorder {
             sc_recorder_create(
                 path.as_ptr(), config.region.as_ref().map_or(ptr::null(), |region| region),
                 config.fps, config.quality, config.display_id.unwrap_or(0),
-                config.capture_microphone, device.as_ref().map_or(ptr::null(), |id| id.as_ptr()),
+                config.audio_source(), device.as_ref().map_or(ptr::null(), |id| id.as_ptr()),
                 config.capture_cursor, error.as_mut_ptr(), error.len(),
             )
         };
@@ -215,4 +217,19 @@ impl Drop for ScreenCaptureRecorder {
             unsafe { sc_recorder_free(self.recorder) };
         }
     }
+}
+
+#[test]
+fn system_audio_requires_explicit_selection_and_enabled_audio() {
+    use crate::AudioSource;
+    let mut config = crate::RecordingConfig::default();
+    assert_eq!(config.audio_source(), AudioSource::Off);
+    config.capture_microphone = true;
+    assert_eq!(config.audio_source(), AudioSource::Microphone);
+    config.microphone_device_id = Some("usb-device".into());
+    assert_eq!(config.audio_source(), AudioSource::Microphone);
+    config.microphone_device_id = Some(crate::SYSTEM_AUDIO_ID.into());
+    assert_eq!(config.audio_source(), AudioSource::System);
+    config.capture_microphone = false;
+    assert_eq!(config.audio_source(), AudioSource::Off);
 }

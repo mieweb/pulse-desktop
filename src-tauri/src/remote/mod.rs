@@ -4,8 +4,8 @@ mod server;
 mod trust;
 
 use crate::state::{AppState, SelectedFrame};
-use screen_capture::{Recorder, RecordingConfig};
-use server::{Network, Session, Start, Status, Take};
+use screen_capture::{AudioSource, Recorder, RecordingConfig};
+use server::{Capture, Network, Session, Start, Status, Take};
 use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
@@ -79,6 +79,7 @@ fn dormant(phase: &'static str, message: Option<String>) -> Status {
         phase,
         qr: None,
         peer: None,
+        previewing: false,
         message,
     }
 }
@@ -109,17 +110,22 @@ async fn restore(app: AppHandle) -> Result<Remote, String> {
     }
     let network = previous_network(&saved, server::networks()?)?;
     Ok(Remote::Live(Listener::new(
-        server::resume(network, start_recorder(app)).await?,
+        server::resume(network, capture(app)).await?,
     )))
 }
 
 struct MacTake {
     recorder: Recorder,
+    audio_source: AudioSource,
     destination: PathBuf,
     partial: PathBuf,
 }
 
 impl Take for MacTake {
+    fn audio_source(&self) -> AudioSource {
+        self.audio_source
+    }
+
     fn finish(mut self: Box<Self>) -> Result<PathBuf, String> {
         self.recorder.stop()?;
         if self.partial.metadata().map_err(|e| e.to_string())?.len() == 0 {
@@ -142,6 +148,28 @@ fn portrait(app: &AppHandle) -> Result<SelectedFrame, String> {
         return Err("Choose a 9:16 frame on the Mac".into());
     }
     Ok(frame)
+}
+
+fn capture(app: AppHandle) -> Capture {
+    let settings = app.clone();
+    Capture {
+        start: start_recorder(app.clone()),
+        audio_source: Arc::new(move || {
+            let state = settings.state::<AppState>();
+            let enabled = *state.mic_enabled.lock().unwrap();
+            let device = state.selected_audio_device.lock().unwrap();
+            AudioSource::selected(enabled, device.as_deref())
+        }),
+        preview: Arc::new(move || {
+            let frame = portrait(&app)?;
+            let jpeg = screen_capture::preview_jpeg(frame.display_id, frame.region())?;
+            // Discard an in-flight frame when the user moved or cleared the selection.
+            if portrait(&app)? != frame {
+                return Err("The capture frame changed".into());
+            }
+            Ok(jpeg)
+        }),
+    }
 }
 
 fn start_recorder(app: AppHandle) -> Start {
@@ -173,10 +201,12 @@ fn start_recorder(app: AppHandle) -> Start {
             microphone_device_id: state.selected_audio_device.lock().unwrap().clone(),
             ..RecordingConfig::default()
         };
+        let audio_source = config.audio_source();
         let mut recorder = Recorder::new(config)?;
         recorder.start()?;
         Ok(Box::new(MacTake {
             recorder,
+            audio_source,
             destination,
             partial,
         }))
@@ -201,11 +231,11 @@ pub async fn remote_open(app: AppHandle, address: Ipv4Addr, resume: bool) -> Res
         .into_iter()
         .find(|n| n.address == address)
         .ok_or("Choose an active Wi-Fi or Ethernet network.")?;
-    let start = start_recorder(app);
+    let capture = capture(app);
     let session = if resume {
-        server::resume(net, start).await?
+        server::resume(net, capture).await?
     } else {
-        server::listen(net, start).await?
+        server::listen(net, capture).await?
     };
     *remote = Remote::Live(Listener::new(session));
     Ok(())

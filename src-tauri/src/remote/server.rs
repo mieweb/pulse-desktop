@@ -10,6 +10,7 @@ use axum::{
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use if_addrs::IfAddr;
 use qrcode::{render::svg, QrCode};
+use screen_capture::AudioSource;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -36,6 +37,9 @@ const INVITE_LIFETIME: Duration = Duration::from_secs(120);
 const RECORDING_LEASE: Duration = Duration::from_secs(10);
 const PHONE_PRESENT: Duration = Duration::from_secs(8);
 const RECENT_TAKE_LIMIT: usize = 256;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(300);
+const PREVIEW_VISIBLE: Duration = Duration::from_secs(3);
+const PREVIEW_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Network {
@@ -78,9 +82,17 @@ impl Network {
 }
 
 pub trait Take: Send {
+    fn audio_source(&self) -> AudioSource;
     fn finish(self: Box<Self>) -> Result<PathBuf, String>;
 }
 pub type Start = Arc<dyn Fn(Uuid, bool) -> Result<Box<dyn Take>, String> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Capture {
+    pub start: Start,
+    pub audio_source: Arc<dyn Fn() -> AudioSource + Send + Sync>,
+    pub preview: Arc<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync>,
+}
 
 pub struct Session {
     #[cfg(test)]
@@ -89,7 +101,8 @@ pub struct Session {
     pub port: u16,
     pub pin: String,
     pub network: Network,
-    start: Start,
+    capture: Capture,
+    preview_slot: Arc<Mutex<Option<Instant>>>,
     inner: Mutex<Inner>,
     closing: watch::Sender<bool>,
 }
@@ -101,6 +114,7 @@ struct Inner {
     store: Store,
     record: Record,
     last_seen: Option<Instant>,
+    last_preview: Option<Instant>,
     recording: Option<(Uuid, Box<dyn Take>)>,
     completed: VecDeque<Uuid>,
     error: Option<String>,
@@ -112,6 +126,7 @@ pub struct Status {
     pub phase: &'static str,
     pub qr: Option<String>,
     pub peer: Option<String>,
+    pub previewing: bool,
     pub message: Option<String>,
 }
 
@@ -119,27 +134,27 @@ fn secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
-pub async fn listen(network: Network, start: Start) -> Result<Arc<Session>, String> {
-    open(network, start, Store::default(), false).await
+pub async fn listen(network: Network, capture: Capture) -> Result<Arc<Session>, String> {
+    open(network, capture, Store::default(), false).await
 }
 
-pub async fn resume(network: Network, start: Start) -> Result<Arc<Session>, String> {
-    open(network, start, Store::default(), true).await
+pub async fn resume(network: Network, capture: Capture) -> Result<Arc<Session>, String> {
+    open(network, capture, Store::default(), true).await
 }
 
 #[cfg(test)]
 pub async fn resume_for_test(
     previous: &Session,
     network: Network,
-    start: Start,
+    capture: Capture,
 ) -> Result<Arc<Session>, String> {
     let store = previous.inner.lock().await.store.clone();
-    open(network, start, store, true).await
+    open(network, capture, store, true).await
 }
 
 async fn open(
     network: Network,
-    start: Start,
+    capture: Capture,
     store: Store,
     resume: bool,
 ) -> Result<Arc<Session>, String> {
@@ -161,7 +176,7 @@ async fn open(
     }
     .map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let (session, tls) = prepare(network, port, start, store, saved).await?;
+    let (session, tls) = prepare(network, port, capture, store, saved).await?;
     let mut closed = session.closing.subscribe();
     let routes = Router::new()
         .route("/pair", post(pair))
@@ -169,6 +184,7 @@ async fn open(
         .route("/stop", post(stop_take))
         .route("/heartbeat", post(heartbeat))
         .route("/probe", post(probe))
+        .route("/preview", get(preview))
         .route("/ack", post(ack))
         .route("/clips/{id}", get(clip))
         .route("/disconnect", post(disconnect))
@@ -248,7 +264,7 @@ async fn open(
 async fn prepare(
     network: Network,
     port: u16,
-    start: Start,
+    capture: Capture,
     store: Store,
     saved: Option<Record>,
 ) -> Result<(Arc<Session>, TlsAcceptor), String> {
@@ -314,6 +330,7 @@ async fn prepare(
         completed: record.acknowledged.into_iter().collect(),
         record,
         last_seen: None,
+        last_preview: None,
         recording: None,
         error: None,
     };
@@ -327,7 +344,8 @@ async fn prepare(
         port,
         pin,
         network,
-        start,
+        capture,
+        preview_slot: Arc::new(Mutex::new(None)),
         closing,
         inner: Mutex::new(inner),
     });
@@ -385,6 +403,10 @@ impl Session {
                 .pending
                 .as_ref()
                 .map(|(addr, _)| addr.ip().to_string()),
+            previewing: !self.closed()
+                && state
+                    .last_preview
+                    .is_some_and(|t| t.elapsed() < PREVIEW_VISIBLE),
             message: state.error.clone(),
         }
     }
@@ -533,12 +555,11 @@ async fn start_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId)
     let mut state = authorized(&session, &headers).await?;
     let phone_mic = id.phone_mic;
     let id = id.take_id;
-    if state
-        .recording
-        .as_ref()
-        .is_some_and(|(active, _)| *active == id)
-    {
-        return ok();
+    let started =
+        |source: AudioSource| Ok(Json(json!({"ok": true, "audioSource": source})).into_response());
+    // A retried Start must describe the active take even if settings have changed.
+    if let Some((_, take)) = state.recording.as_ref().filter(|(active, _)| *active == id) {
+        return started(take.audio_source());
     }
     if state.recording.is_some() || state.record.ready.is_some() || state.completed.contains(&id) {
         return Err(fail(
@@ -546,17 +567,18 @@ async fn start_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId)
             "Finish the previous take before starting another",
         ));
     }
-    let capture = session.start.clone();
+    let capture = session.capture.start.clone();
     let result = tokio::task::spawn_blocking(move || capture(id, phone_mic))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
     match result {
         Ok(recorder) => {
+            let source = recorder.audio_source();
             state.recording = Some((id, recorder));
             state.last_seen = Some(Instant::now());
             state.error = None;
-            ok()
+            started(source)
         }
         Err(message) => {
             state.error = Some(message.clone());
@@ -619,7 +641,52 @@ async fn heartbeat(State(session): State<Arc<Session>>, headers: HeaderMap) -> A
     let mut state = authorized(&session, &headers).await?;
     state.last_seen = Some(Instant::now());
     let ready = state.record.ready.as_ref().map(|take| take.id);
-    Ok(Json(json!({"ok": true, "readyTakeId": ready})).into_response())
+    let source = (session.capture.audio_source)();
+    Ok(Json(json!({"ok": true, "readyTakeId": ready, "audioSource": source})).into_response())
+}
+
+// Only the paired phone can request a frame. Do not keep a take alive, hold the
+// shutter lock while capturing, or queue work behind a slow screenshot.
+async fn preview(State(session): State<Arc<Session>>, headers: HeaderMap) -> ApiResult {
+    drop(authorized(&session, &headers).await?);
+    let busy = || fail(StatusCode::CONFLICT, "The preview is busy");
+    let mut slot = session
+        .preview_slot
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| busy())?;
+    if slot.is_some_and(|t| t.elapsed() < PREVIEW_INTERVAL) {
+        return Err(busy());
+    }
+    *slot = Some(Instant::now());
+    let source = session.clone();
+    let jpeg = tokio::task::spawn_blocking(move || {
+        // Keep the slot until the native call returns, even if the phone cancels.
+        let _slot = slot;
+        if source.closed() {
+            return Err("The remote was closed".to_string());
+        }
+        (source.capture.preview)()
+    })
+    .await
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Preview failed"))?
+    .map_err(|error| fail(StatusCode::CONFLICT, error))?;
+    if jpeg.is_empty() || jpeg.len() > PREVIEW_LIMIT {
+        return Err(fail(StatusCode::CONFLICT, "Preview frame unavailable"));
+    }
+    let mut state = session.inner.lock().await;
+    if session.closed() {
+        return Err(fail(StatusCode::GONE, "The remote was closed"));
+    }
+    state.last_preview = Some(Instant::now());
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        jpeg,
+    )
+        .into_response())
 }
 
 async fn clip(
@@ -713,6 +780,10 @@ mod contract_tests {
 
     struct Fixture(PathBuf);
     impl Take for Fixture {
+        fn audio_source(&self) -> AudioSource {
+            AudioSource::Off
+        }
+
         fn finish(self: Box<Self>) -> Result<PathBuf, String> {
             Ok(self.0)
         }
@@ -723,6 +794,14 @@ mod contract_tests {
             name: "en0".into(),
             address: Ipv4Addr::new(10, 1, 1, 2),
             mask: Ipv4Addr::new(255, 255, 255, 0),
+        }
+    }
+
+    fn recorder(start: Start) -> Capture {
+        Capture {
+            start,
+            audio_source: Arc::new(|| AudioSource::System),
+            preview: Arc::new(|| panic!("Only a preview request can read the screen")),
         }
     }
 
@@ -787,9 +866,15 @@ mod contract_tests {
     async fn saved_pair_reconnects_without_invite_and_can_be_revoked() {
         let store = Store::default();
         let start: Start = Arc::new(|_, _| panic!("A heartbeat must not operate the recorder"));
-        let (initial, _) = prepare(network(), 5555, start.clone(), store.clone(), None)
-            .await
-            .unwrap();
+        let (initial, _) = prepare(
+            network(),
+            5555,
+            recorder(start.clone()),
+            store.clone(),
+            None,
+        )
+        .await
+        .unwrap();
         let headers = approve(&initial).await;
         let initial_generation = store.load().unwrap().unwrap().generation;
         let invitation = initial.uri.clone();
@@ -798,9 +883,15 @@ mod contract_tests {
         assert!(!store.load().unwrap().unwrap().saved.enabled);
         let mut changed = network();
         changed.address = Ipv4Addr::new(10, 1, 1, 7);
-        let (current, _) = prepare(changed, 5556, start, store.clone(), store.load().unwrap())
-            .await
-            .unwrap();
+        let (current, _) = prepare(
+            changed,
+            5556,
+            recorder(start),
+            store.clone(),
+            store.load().unwrap(),
+        )
+        .await
+        .unwrap();
         assert!(current.uri.is_empty() && !invitation.is_empty());
         assert_eq!(initial.pin, current.pin);
         assert!(current.status().await.qr.is_none());
@@ -861,6 +952,125 @@ mod contract_tests {
     }
 
     #[tokio::test]
+    async fn preview_requires_pairing_never_renews_a_take_and_has_no_cache() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let capture = Capture {
+            start: Arc::new(|_, _| panic!("Preview must not start a recording")),
+            audio_source: Arc::new(|| AudioSource::System),
+            preview: Arc::new(move || match count.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Ok(vec![0xff, 0xd8, 0xff, 0xd9]),
+                2 => Ok(vec![0; PREVIEW_LIMIT + 1]),
+                _ => Err("No selected frame".into()),
+            }),
+        };
+        let (session, _) = prepare(network(), 5555, capture, Store::default(), None)
+            .await
+            .unwrap();
+        let state = State(session.clone());
+        assert_eq!(
+            preview(state.clone(), HeaderMap::new())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let headers = approve(&session).await;
+        assert_eq!(
+            preview(state.clone(), HeaderMap::new())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!session.status().await.previewing);
+
+        let response = preview(state.clone(), headers.clone()).await.unwrap();
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "image/jpeg");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(response.into_body(), PREVIEW_LIMIT)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], &[0xff, 0xd8, 0xff, 0xd9]);
+        assert!(session.status().await.previewing);
+        *session.preview_slot.lock().await = Some(Instant::now());
+        assert_eq!(
+            preview(state.clone(), headers.clone()).await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let expired = Instant::now() - RECORDING_LEASE;
+        {
+            let mut inner = session.inner.lock().await;
+            inner.recording = Some((Uuid::new_v4(), Box::new(Fixture(PathBuf::new()))));
+            inner.last_seen = Some(expired);
+        }
+        *session.preview_slot.lock().await = None;
+        preview(state.clone(), headers.clone()).await.unwrap();
+        assert_eq!(session.inner.lock().await.last_seen, Some(expired));
+
+        // Do not serve the old frame when the next capture overflows or fails.
+        session.inner.lock().await.last_preview = Some(Instant::now() - PREVIEW_VISIBLE);
+        for _ in 0..2 {
+            *session.preview_slot.lock().await = None;
+            assert_eq!(
+                preview(state.clone(), headers.clone()).await.unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+            assert!(!session.status().await.previewing);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_preview_does_not_block_the_shutter_or_survive_pause() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let capture = Capture {
+            start: Arc::new(|_, _| Err("Shutter reached".into())),
+            audio_source: Arc::new(|| AudioSource::System),
+            preview: Arc::new(move || {
+                signal.notify_one();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+                Ok(vec![1])
+            }),
+        };
+        let (session, _) = prepare(network(), 5555, capture, Store::default(), None)
+            .await
+            .unwrap();
+        let headers = approve(&session).await;
+        let pending = tokio::spawn(preview(State(session.clone()), headers.clone()));
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            preview(State(session.clone()), headers.clone())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        let id = TakeId {
+            take_id: Uuid::new_v4(),
+            phone_mic: false,
+        };
+        let error = start_take_inner(session.clone(), headers, id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.1 .0["error"], "Shutter reached");
+        session.close().await;
+        release.send(()).unwrap();
+        assert_eq!(pending.await.unwrap().unwrap_err().0, StatusCode::GONE);
+        assert!(!session.status().await.previewing);
+    }
+
+    #[tokio::test]
     async fn only_approved_pair_can_make_one_take_and_retries_do_not_recapture() {
         let starts = Arc::new(AtomicUsize::new(0));
         let count = starts.clone();
@@ -874,9 +1084,15 @@ mod contract_tests {
             Ok(Box::new(Fixture(file.clone())))
         });
         let store = Store::default();
-        let (session, _) = prepare(network.clone(), 5555, start.clone(), store.clone(), None)
-            .await
-            .unwrap();
+        let (session, _) = prepare(
+            network.clone(),
+            5555,
+            recorder(start.clone()),
+            store.clone(),
+            None,
+        )
+        .await
+        .unwrap();
         let id = Uuid::new_v4();
         let take = || TakeId {
             take_id: id,
@@ -890,12 +1106,15 @@ mod contract_tests {
             StatusCode::UNAUTHORIZED
         );
         let headers = approve(&session).await;
-        start_take_inner(session.clone(), headers.clone(), take())
-            .await
-            .unwrap();
-        start_take_inner(session.clone(), headers.clone(), take())
-            .await
-            .unwrap();
+        for _ in 0..2 {
+            let res = start_take_inner(session.clone(), headers.clone(), take())
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+            let status: Value = serde_json::from_slice(&bytes).unwrap();
+            // The phone supplies narration, so the Mac records video only.
+            assert_eq!(status, json!({"ok":true, "audioSource":"off"}));
+        }
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         let expired = Instant::now() - RECORDING_LEASE;
         session.inner.lock().await.last_seen = Some(expired);
@@ -914,6 +1133,8 @@ mod contract_tests {
         let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
         let status: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(status["readyTakeId"], id.to_string());
+        // Heartbeat describes the Mac setting for the next recording.
+        assert_eq!(status["audioSource"], "system");
         stop_take_inner(session.clone(), headers.clone(), take())
             .await
             .unwrap();
@@ -922,7 +1143,7 @@ mod contract_tests {
             prepare(
                 network.clone(),
                 5555,
-                start.clone(),
+                recorder(start.clone()),
                 store.clone(),
                 store.load().unwrap(),
             )

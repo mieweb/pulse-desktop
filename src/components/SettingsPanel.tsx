@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { ChevronDown, Crop, Maximize, Mic, MicOff, Monitor, RectangleHorizontal, RectangleVertical } from 'lucide-react';
+import { ChevronDown, Crop, Maximize, Mic, MicOff, Monitor, RectangleHorizontal, RectangleVertical, Volume2, VolumeX } from 'lucide-react';
 import type { AppSettings, AspectRatio, AudioDevice, RecordingStatus } from '../types';
 import { isMac, type Capture } from '../hooks/useCapture';
 import { ScreenRecordingAccess } from './ScreenRecordingAccess';
@@ -34,9 +34,12 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
   const [error, setError] = useState('');
   const [screenAccess, setScreenAccess] = useState<boolean | null>(null);
   const { frame, label, aspect, remoteActive, refresh } = capture;
-  const mic = settings.micEnabled;
+  const audioEnabled = settings.micEnabled;
+  const selected = settings.selectedAudioDevice;
+  const systemAudio = selected?.is_system_audio;
+  const AudioIcon = systemAudio ? (audioEnabled ? Volume2 : VolumeX) : (audioEnabled ? Mic : MicOff);
   const defaultMic = devices.find(device => device.is_default);
-  const missingMic = settings.selectedAudioDevice && !devices.some(device => device.id === settings.selectedAudioDevice);
+  const missingInput = selected && !devices.some(device => device.id === selected.id);
 
   useEffect(() => {
     if (sheet !== 'audio') return;
@@ -67,11 +70,11 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
     await invoke('open_region_selector', { aspectRatio: ratio, scaleToPreset: false });
     setSheet(null);
   });
-  const toggleMic = async () => {
-    await invoke('set_mic_enabled', { enabled: !mic });
-    onSettingsChange({ micEnabled: !mic });
+  const toggleAudio = async () => {
+    await invoke('set_mic_enabled', { enabled: !audioEnabled });
+    onSettingsChange({ micEnabled: !audioEnabled });
   };
-  const micLabel = mic ? 'Mute microphone' : 'Enable microphone';
+  const audioLabel = `${audioEnabled ? 'Mute' : 'Enable'} ${systemAudio ? 'Mac system audio' : 'microphone'}`;
 
   return (
     <section className="capture-bar" aria-label="Capture">
@@ -82,16 +85,16 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
       <Shutter capture={capture} status={status} disabled={!hasProject || !isMac}
         onPair={onPair} onError={onError} />
       <div className="audio-option">
-        <button disabled={busy || locked} aria-label={micLabel} title={micLabel}
+        <button disabled={busy || locked} aria-label={audioLabel} title={audioLabel}
           onClick={async () => {
             setBusy(true);
-            try { await toggleMic(); }
+            try { await toggleAudio(); }
             catch (err) { onError(String(err)); }
             finally { setBusy(false); }
           }}>
-          {mic ? <Mic size={18} /> : <MicOff size={18} />} {mic ? 'Mic on' : 'Mic off'}
+          <AudioIcon size={18} /> {systemAudio ? 'System' : 'Mic'} {audioEnabled ? 'on' : 'off'}
         </button>
-        <button disabled={locked} title="Microphone settings" aria-label="Microphone settings"
+        <button disabled={locked} title="Audio settings" aria-label="Audio settings"
           onClick={() => open('audio')}><ChevronDown size={14} /></button>
       </div>
       {sheet === 'frame' && (
@@ -124,24 +127,28 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
         </Sheet>
       )}
       {sheet === 'audio' && (
-        <Sheet title="Microphone" onClose={() => setSheet(null)}>
-          <label className="check-row"><input type="checkbox" checked={mic} disabled={busy || locked}
-            onChange={() => act(toggleMic)} />Record microphone audio</label>
-          <label>Input device
-            <select value={settings.selectedAudioDevice ?? ''} disabled={busy || locked || !mic || (!devices.length && !missingMic)}
+        <Sheet title="Audio settings" onClose={() => setSheet(null)}>
+          <label className="check-row"><input type="checkbox" checked={audioEnabled} disabled={busy || locked}
+            onChange={() => act(toggleAudio)} />Record audio</label>
+          <label>Audio source
+            <select value={selected?.id ?? ''} disabled={busy || locked || (!devices.length && !missingInput)}
+              aria-describedby={devices.some(d => d.is_system_audio) ? 'mac-audio-scope' : undefined}
               onChange={e => {
                 const deviceId = e.target.value;
                 void act(async () => {
                   await invoke('set_audio_device', { deviceId });
-                  onSettingsChange({ selectedAudioDevice: deviceId || undefined });
+                  onSettingsChange({ selectedAudioDevice: devices.find(d => d.id === deviceId) });
                 });
               }}>
-              <option value="">{defaultMic ? `System default · ${defaultMic.name}` : 'System default'}</option>
-              {missingMic && <option value={settings.selectedAudioDevice} disabled>Selected microphone unavailable</option>}
+              <option value="">{defaultMic ? `Default microphone · ${defaultMic.name}` : 'Default microphone'}</option>
+              {missingInput && <option value={selected.id} disabled>Selected input unavailable</option>}
               {devices.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
             </select>
           </label>
-          {isMac && <p>When you choose iPhone narration in Pulse Cam, the phone records your voice instead of the Mac.</p>}
+          {devices.some(d => d.is_system_audio) && (
+            <p id="mac-audio-scope">Mac system audio records sound from other apps across your Mac, including apps outside the frame. It leaves the microphone off.</p>
+          )}
+          {isMac && <p>Choosing the iPhone microphone in Pulse Cam overrides this setting. You’ll hear your voice in the iPhone project only.</p>}
           {error && <p role="alert">{error}</p>}
         </Sheet>
       )}

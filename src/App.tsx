@@ -60,6 +60,7 @@ function Workspace() {
     capture.phase === 'inviting' ? 'Pairing…' :
     capture.phase === 'paused' ? 'Remote paused' :
     capture.phase === 'offline' ? 'Remote offline' :
+    capture.remote?.previewing ? 'Live on iPhone' :
     capture.phase === 'waiting' ? 'iPhone remote' : capture.remoteActive ? 'iPhone paired' : 'Pair iPhone';
 
   useEffect(() => {
@@ -94,7 +95,7 @@ function Workspace() {
           </button>
           {isMac && <button className="pair-button" onClick={onPair}
             disabled={!capture.remoteActive && (locked || (!currentProject && (!capture.phase || capture.phase === 'closed')))}>
-            <Smartphone size={16} />{pairLabel}
+            <Smartphone size={16} /><span role="status">{pairLabel}</span>
           </button>}
         </header>
         {error && <div role="alert" className="notice">

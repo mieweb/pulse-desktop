@@ -7,6 +7,7 @@ export type RemoteStatus = {
   qr: string | null;
   phase: 'inviting' | 'approval' | 'paired' | 'recording' | 'closed' | 'waiting' | 'paused' | 'offline';
   peer: string | null;
+  previewing: boolean;
   message: string | null;
 };
 type Frame = [number, number, number, number];

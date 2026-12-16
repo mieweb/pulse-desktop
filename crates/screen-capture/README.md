@@ -63,10 +63,40 @@ let mut recorder = Recorder::new(config)?;
 recorder.start()?;
 ```
 
+## Recording audio
+
+For microphone recording, enable `capture_microphone` and leave `microphone_device_id` unset
+for the default input or choose an enumerated device. On macOS 13 and later, the picker also
+offers `SYSTEM_AUDIO_ID` for stereo playback from other apps across the Mac. It captures
+audio outside the frame as well. This mode excludes the current process and never opens a
+microphone. Setting `capture_microphone` to false disables both sources, including during
+iPhone narration. The app starts with the default microphone on each launch.
+
+Run `bash tests/macos-microphone.sh` with Xcode, ffmpeg, ffprobe and Python 3 to check
+microphone conversion and stereo system audio with generated tones. This test opens no devices.
+
+## Portrait preview
+
+On macOS 14 and later, call `preview_jpeg(display_id, region)` from a blocking worker to
+get one 270 × 480 JPEG of the selected portrait region. The coordinates are points
+measured from the display’s top left. Preview excludes this app’s windows, uses no
+microphone or temporary file and can run alongside a recording. Missing permission,
+an invalid display or crop, or a busy or slow capture returns an error. The caller
+waits up to one second for ScreenCaptureKit.
+
+Run `bash tests/macos-preview.sh` to check the crop and JPEG encoder on synthetic
+input. This test opens no display and needs no capture permission.
+
+For an integration check, run `bash tests/macos-region.sh` from a terminal that already has
+Screen Recording access. An isolated window draws red and green bands surrounded by blue.
+The test restricts capture to that window, disables cursor and microphone capture, then checks
+the H.264 recording and the JPEGs returned before and during recording. It rejects blue pixels
+outside the crop and blank edges caused by incorrect scaling.
+
 ## Platform Requirements
 
 ### macOS
-- macOS 10.15+ (for ScreenCaptureKit)
+- macOS 12.3+ for recording, macOS 14+ for portrait preview
 - Screen Recording permission granted
 
 ### Windows

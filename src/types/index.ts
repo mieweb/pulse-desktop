@@ -26,7 +26,7 @@ export interface RecordingState {
 export interface AppSettings {
   outputFolder: string;
   micEnabled: boolean;
-  selectedAudioDevice?: string; // Audio device ID
+  selectedAudioDevice?: AudioDevice;
 }
 
 // Audio device types
@@ -35,6 +35,7 @@ export interface AudioDevice {
   name: string;
   is_default: boolean;
   is_builtin: boolean;
+  is_system_audio: boolean;
 }
 
 // Project management types

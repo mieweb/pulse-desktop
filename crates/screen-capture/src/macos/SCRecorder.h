@@ -30,6 +30,16 @@ typedef void (*SCRecorderCallback)(int32_t event, void* user_data);
 #define SC_EVENT_ERROR   2
 #define SC_EVENT_FRAME   3
 
+// Returns the number of JPEG bytes copied, or zero when no preview is available.
+size_t sc_preview_jpeg(uint32_t display_id, SCCaptureRegion region, uint8_t *buffer, size_t capacity);
+
+bool sc_system_audio_available(void);
+typedef enum : uint8_t {
+    SCAudioOff = 0,
+    SCAudioMicrophone = 1,
+    SCAudioSystem = 2,
+} SCAudioSource;
+
 // Create a new recorder
 // Returns NULL on failure
 // audio_device_id: optional device unique ID (NULL for auto-select)
@@ -39,7 +49,7 @@ SCRecorder* sc_recorder_create(
     uint32_t fps,
     uint32_t quality,
     uint32_t display_id,
-    bool capture_audio,
+    SCAudioSource audio_source,
     const char* audio_device_id,
     bool capture_cursor,
     char* error,

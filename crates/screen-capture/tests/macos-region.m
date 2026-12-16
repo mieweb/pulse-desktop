@@ -5,12 +5,32 @@
 #import "SCRecorder.h"
 
 static SCWindow *patternWindow;
-static BOOL patternFilterInstalled;
+static int patternFilters;
+static void (*setCursor)(id, SEL, BOOL);
+
+static void hideCursor(id self, SEL selector, BOOL requested) {
+    setCursor(self, selector, NO);
+}
 
 static id onlyPattern(id self, SEL selector, SCDisplay *display, NSArray *applications, NSArray *windows) {
     if (!patternWindow || display.displayID != CGMainDisplayID()) abort();
-    patternFilterInstalled = YES;
+    patternFilters++;
     return [self initWithDisplay:display includingWindows:@[patternWindow]];
+}
+
+// Run the production screenshot path using the same isolated window as the recorder.
+static void checkPreview(SCCaptureRegion region, const char *path) {
+    if (@available(macOS 14.0, *)) {
+        int before = patternFilters;
+        NSMutableData *jpeg = [NSMutableData dataWithLength:256 * 1024];
+        size_t length = sc_preview_jpeg(CGMainDisplayID(), region, jpeg.mutableBytes, jpeg.length);
+        if (patternFilters != before + 1 || !length || length >= jpeg.length) {
+            fprintf(stderr, "No preview of the isolated pattern window\n");
+            exit(1);
+        }
+        jpeg.length = length;
+        if (![jpeg writeToFile:[NSString stringWithUTF8String:path] atomically:YES]) exit(1);
+    }
 }
 
 void rust_log_info(const char *s) { fprintf(stderr, "%s\n", s); }
@@ -30,8 +50,8 @@ void rust_log_error(const char *s) { fprintf(stderr, "%s\n", s); }
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc != 2 || !CGPreflightScreenCaptureAccess()) {
-            fprintf(stderr, "Run from a terminal with Screen Recording access and pass a fresh output path.\n");
+        if (argc != 4 || !CGPreflightScreenCaptureAccess()) {
+            fprintf(stderr, "Run from a terminal with Screen Recording access and pass fresh output paths.\n");
             return 1;
         }
         [NSApplication sharedApplication];
@@ -50,22 +70,34 @@ int main(int argc, const char **argv) {
         [window display];
         CGWindowID patternID = (CGWindowID)window.windowNumber;
         // All capture in this harness must use the synthetic window as its sole source.
-        method_setImplementation(class_getInstanceMethod(SCContentFilter.class,
-            @selector(initWithDisplay:excludingApplications:exceptingWindows:)), (IMP)onlyPattern);
+        Method filter = class_getInstanceMethod(SCContentFilter.class,
+            @selector(initWithDisplay:excludingApplications:exceptingWindows:));
+        Method cursor = class_getInstanceMethod(SCStreamConfiguration.class, @selector(setShowsCursor:));
+        if (!filter || !cursor) abort();
+        method_setImplementation(filter, (IMP)onlyPattern);
+        setCursor = (void (*)(id, SEL, BOOL))method_setImplementation(cursor, (IMP)hideCursor);
 
         [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
-            for (SCWindow *w in content.windows) if (w.windowID == patternID) patternWindow = w;
+            for (SCWindow *w in content.windows) {
+                if (w.windowID == patternID && w.owningApplication.processID == NSProcessInfo.processInfo.processIdentifier) {
+                    patternWindow = w;
+                }
+            }
             if (!patternWindow) { fprintf(stderr, "Synthetic window unavailable\n"); exit(1); }
             // Recorder setup waits on ScreenCaptureKit callbacks, so leave this callback queue first.
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 SCCaptureRegion region = {260, 280, 90, 160};
+                checkPreview(region, argv[2]);
+                int before = patternFilters;
                 char message[1024] = {};
                 SCRecorder *rec = sc_recorder_create(argv[1], &region, 30, 80, CGMainDisplayID(),
-                                                      false, NULL, false, message, sizeof(message));
+                                                      SCAudioOff, NULL, false, message, sizeof(message));
                 if (!rec) { fprintf(stderr, "%s\n", message); exit(1); }
-                if (!patternFilterInstalled) abort();
+                if (patternFilters != before + 1) abort();
                 if (sc_recorder_start(rec)) { fprintf(stderr, "%s\n", sc_recorder_last_error(rec)); exit(1); }
-                [NSThread sleepForTimeInterval:1.2];
+                [NSThread sleepForTimeInterval:0.6];
+                checkPreview(region, argv[3]);
+                [NSThread sleepForTimeInterval:0.6];
                 if (sc_recorder_stop(rec)) { fprintf(stderr, "%s\n", sc_recorder_last_error(rec)); exit(1); }
                 printf("%.3f\n", sc_recorder_duration(rec));
                 sc_recorder_free(rec);
