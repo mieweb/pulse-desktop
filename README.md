@@ -8,13 +8,30 @@ The Windows capture backend is still a stub.
 ## Build and run on Mac
 
 Install Xcode Command Line Tools, Node 24 with npm, Deno 2, and stable Rust. The production build
-uses the Xcode macOS SDK and the native ScreenCaptureKit and AVFoundation frameworks. From the
-workspace root run
+uses the Xcode macOS SDK and the native ScreenCaptureKit and AVFoundation frameworks. The packaged
+Mac app uses the Developer ID Application identity for team `X5873NL7XM` in
+[`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json). The signing certificate and private key
+must be available in the build machine’s keychain. From the workspace root run
 
 ```bash
 npm ci
 npm run tauri -- build --bundles app
-open target/release/bundle/macos/pulse-desktop.app
+app=target/release/bundle/macos/pulse-desktop.app
+codesign --verify --strict --verbose=2 "$app"
+codesign -d -r- "$app"
+open "$app"
+```
+
+The designated requirement should include `com.horner.pulse-desktop` and the signing team.
+Keeping these stable lets macOS recognize the same app after a rebuild. A local signed build
+still needs separate notarization before public distribution.
+
+For development without the release certificate, use `npm run tauri -- dev`. To test a packaged
+app with another certificate, run `security find-identity -v -p codesigning` and pass a consistent
+local identity in a Tauri build override. Changing identities can require fresh consent.
+
+```bash
+npm run tauri -- build --bundles app --config '{"bundle":{"macOS":{"signingIdentity":"Apple Development: Your Name (ID)"}}}'
 ```
 
 The built app targets macOS 12.3 or later. The root `Cargo.lock` pins the native Tauri packages to
@@ -40,6 +57,11 @@ in **Privacy & Security → Screen & System Audio Recording**, then reopen Pulse
 Older macOS versions call this pane **Screen Recording**. If Pulse is missing from the list, open the
 capture area control in Pulse and choose **Check screen recording access** to request permission.
 A development process and the app launched from Finder can have different permissions.
+
+If migrating from an ad-hoc build and the switch stays on while access fails, quit Pulse and
+verify the new signature first. To remove the stale Screen Recording entry for Pulse alone, run
+`tccutil reset ScreenCapture com.horner.pulse-desktop` once. Reopen the signed app, choose
+**Check screen recording access**, and approve it in macOS. Skip this reset on routine updates.
 
 <img src="docs/screen-recording-access.png" width="482" alt="Screen recording permission notice with the Open System Settings button">
 

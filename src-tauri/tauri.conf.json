@@ -28,6 +28,7 @@
     "active": true,
     "macOS": {
       "minimumSystemVersion": "12.3",
+      "signingIdentity": "Developer ID Application: Medical Informatics Engineering, Inc. (X5873NL7XM)",
       "entitlements": "entitlements.plist"
     },
     "targets": "all",
