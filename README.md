@@ -35,10 +35,13 @@ Drag within an existing frame to move it, draw a new one to resize, or press Esc
 The size shown is in display points. The saved file uses the display's pixel scale.
 Use **Mic on** or **Mic off** to toggle audio and the adjacent arrow to select an input.
 
-If capture needs permission, open the capture area control and choose **Check screen recording access**.
-In macOS **System Settings → Privacy & Security → Screen & System Audio Recording**, allow Pulse Desktop
-and reopen the app. Older macOS versions call this **Screen Recording**. Check the frame again after
-reopening. A development process and the app launched from Finder can have different permissions.
+If Pulse needs permission, click **Open System Settings** in the notice. Enable **pulse-desktop.app**
+in **Privacy & Security → Screen & System Audio Recording**, then reopen Pulse and check the frame.
+Older macOS versions call this pane **Screen Recording**. If Pulse is missing from the list, open the
+capture area control in Pulse and choose **Check screen recording access** to request permission.
+A development process and the app launched from Finder can have different permissions.
+
+<img src="docs/screen-recording-access.png" width="482" alt="Screen recording permission notice with the Open System Settings button">
 
 ## Capture from an iPhone
 

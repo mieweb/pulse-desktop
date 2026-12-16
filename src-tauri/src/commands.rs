@@ -408,22 +408,22 @@ async fn reinitialize_capturer_if_needed(state: State<'_, AppState>) -> Result<(
     Ok(())
 }
 
-/// Authorize screen capture (macOS specific)
+/// Only a user-initiated access check should request macOS consent.
+#[cfg(target_os = "macos")]
 #[tauri::command]
-pub async fn authorize_capture() -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        if screen_capture::request_screen_access() {
-            Ok("Screen recording is authorized.".into())
-        } else {
-            Err("Allow Pulse Desktop in System Settings > Privacy & Security > Screen & System Audio Recording, then reopen it.".into())
-        }
-    }
-    
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok("Screen capture authorization not required on this platform.".to_string())
-    }
+pub async fn authorize_capture() -> bool {
+    screen_capture::request_screen_access()
+}
+
+/// The webview can open only the macOS screen recording pane through this command.
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn open_screen_recording_settings() -> Result<(), String> {
+    tauri_plugin_opener::open_url(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        None::<&str>,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Get current output folder

@@ -41,7 +41,10 @@ pub fn run() {
             commands::set_mic_enabled,
             commands::get_audio_devices,
             commands::set_audio_device,
+            #[cfg(target_os = "macos")]
             commands::authorize_capture,
+            #[cfg(target_os = "macos")]
+            commands::open_screen_recording_settings,
             commands::get_output_folder,
             commands::init_hotkey,
             commands::start_recording,

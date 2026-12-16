@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { ChevronDown, Crop, Maximize, Mic, MicOff, Monitor, RectangleHorizontal, RectangleVertical } from 'lucide-react';
 import type { AppSettings, AspectRatio, AudioDevice, RecordingStatus } from '../types';
 import { isMac, type Capture } from '../hooks/useCapture';
+import { ScreenRecordingAccess } from './ScreenRecordingAccess';
 import { Sheet } from './Sheet';
 import { Shutter } from './Shutter';
 import { StatusIndicator } from './StatusIndicator';
@@ -31,7 +32,7 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [screenAccess, setScreenAccess] = useState<boolean | null>(null);
   const { frame, label, aspect, remoteActive, refresh } = capture;
   const mic = settings.micEnabled;
 
@@ -46,14 +47,14 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
 
   function open(which: 'frame' | 'audio') {
     setError('');
-    setNotice('');
+    setScreenAccess(null);
     setSheet(which);
   }
 
   async function act(action: () => Promise<void>) {
     setBusy(true);
     setError('');
-    setNotice('');
+    setScreenAccess(null);
     try { await action(); }
     catch (err) { setError(String(err)); }
     finally { setBusy(false); }
@@ -111,10 +112,11 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
             })}><Monitor size={16} /> Use full screen</button>}
           <StatusIndicator locked={locked || remoteActive} />
           {isMac && <button className="secondary-action" disabled={busy || locked}
-            onClick={() => act(async () => setNotice(await invoke<string>('authorize_capture')))}>
+            onClick={() => act(async () => setScreenAccess(await invoke<boolean>('authorize_capture')))}>
             Check screen recording access
           </button>}
-          {notice && <p role="status">{notice}</p>}
+          {screenAccess === true && <p role="status">Screen recording is allowed.</p>}
+          {screenAccess === false && <div role="alert"><ScreenRecordingAccess /></div>}
           {error && <p role="alert">{error}</p>}
         </Sheet>
       )}

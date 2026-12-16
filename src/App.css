@@ -123,6 +123,23 @@ button { cursor: pointer; }
   font-size: 13px;
 }
 .notice span { flex: 1; overflow-wrap: anywhere; }
+.screen-access {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+}
+.screen-access > div { flex: 1 1 230px; }
+.screen-access p { margin-top: 3px; line-height: 1.4; }
+.screen-access .secondary-action {
+  flex: none;
+  padding: 8px 12px;
+  font-size: 13px;
+  background: var(--surface);
+  border: 1px solid var(--separator);
+}
 .sheet {
   width: min(410px, 90vw);
   max-height: 93vh;

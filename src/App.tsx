@@ -6,6 +6,7 @@ import { useRecording } from './hooks/useRecording';
 import { useSettings } from './hooks/useSettings';
 import { useProjects } from './hooks/useProjects';
 import { isMac, useCapture } from './hooks/useCapture';
+import { ScreenRecordingAccess } from './components/ScreenRecordingAccess';
 import { SettingsPanel } from './components/SettingsPanel';
 import { PhoneRemote } from './components/PhoneRemote';
 import { RegionOverlay } from './components/RegionOverlay';
@@ -53,7 +54,8 @@ function Workspace() {
     return choice ? choice === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   });
   const locked = recording.status === 'recording' || recording.status === 'saving' || capture.phase === 'recording';
-  const error = recording.error || library.error || capture.error;
+  const error = recording.error?.message || library.error || capture.error;
+  const needsScreenAccess = isMac && recording.error?.code === 'screen-capture-permission';
   const pairLabel = capture.phase === 'approval' ? 'Review iPhone' :
     capture.phase === 'inviting' ? 'Pairing…' : capture.remoteActive ? 'iPhone paired' : 'Pair iPhone';
 
@@ -93,7 +95,7 @@ function Workspace() {
           </button>}
         </header>
         {error && <div role="alert" className="notice">
-          <span>{error}</span>
+          {needsScreenAccess ? <ScreenRecordingAccess /> : <span>{error}</span>}
           {recording.error && <button className="circle" aria-label="Dismiss" onClick={() => recording.setError('')}>
             <X size={15} />
           </button>}

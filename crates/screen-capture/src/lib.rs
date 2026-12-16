@@ -140,6 +140,15 @@ pub fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
     }
 }
 
+/// Query permission without displaying the macOS consent prompt.
+#[cfg(target_os = "macos")]
+pub fn has_screen_access() -> bool {
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
 #[cfg(target_os = "macos")]
 pub fn request_screen_access() -> bool {
     extern "C" { fn CGRequestScreenCaptureAccess() -> bool; }
