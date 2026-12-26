@@ -15,7 +15,8 @@ same library in `~/Library/Application Support/Pulse Nearby`. Keep that director
 1. Choose **Shared Pulses** in the recorder sidebar. Choose a saved project, or click
    **Join a Pulse** and paste a private editor or Mac host invitation from Pulse on your
    phone. Leave Pulse Desktop open to host authorized collaborators.
-2. To share a completed recording, use the people icon beside its Play button. Select the
+2. To share a completed recording, use the people icon beside its Play button. If you just
+   undid a removal, Pulse waits for the timeline to save before opening the editor. Select the
    destination in the shared editor, choose **Add to Pulse…**, then check the recording,
    project and owner before confirming **Add Recording**. Cancel to keep the clip local.
 3. The shared project gets a copy of the complete recording. Removing a beat cannot recall
