@@ -83,7 +83,8 @@ before and during recording. All capture in the check is restricted to the test 
 
 For checks without screen access, run `bash crates/screen-capture/tests/macos-preview.sh`.
 It checks the crop, stream updates, rejected moves and timeouts. The [frame geometry
-test](src-tauri/tests/macos-frame.m) covers display coordinates, grip placement and edge clamping.
+test](src-tauri/tests/macos-frame.m) covers display coordinates, grip placement, edge clamping,
+keyboard shortcuts and the grip's accessibility actions.
 Run the compile command at the top of that file and run the resulting executable.
 
 Run `crates/screen-capture/tests/macos-microphone.sh` with the same tools to check audio sample
@@ -109,6 +110,11 @@ The size shown is in display points. The saved file uses the display's pixel sca
 3. For an iPhone-controlled take, choose **9:16**, hold the shutter on the phone and drag
    on the Mac. The phone preview follows the selected area. Moving the frame can expose
    different content to a paired phone, even while it is previewing before a take.
+
+With Pulse Desktop in front, choose **Capture → Pan Left**, **Pan Right**, **Pan Up** or
+**Pan Down**, or press **⌥⌘** with an arrow key. Each step moves the frame 16 display
+points, stopping at the display edge. With VoiceOver, open the **Capture frame** handle's
+Actions menu for the same commands. These controls work before and during recording.
 
 The frame stays on the same display and keeps its size throughout the take. The last
 accepted position becomes the next starting point. Choose **Use full screen** to remove the

@@ -8,6 +8,18 @@ typedef NS_ENUM(NSUInteger, PulsePart) { Top, Bottom, Left, Right, Grip };
 
 static const CGFloat hitSize = 8, lineSize = 2, gripWidth = 118, gripHeight = 26;
 
+// Keyboard and VoiceOver use the same steps in AppKit coordinates as a drag.
+static const struct {
+    __unsafe_unretained NSString *name;
+    unichar key;
+    NSPoint step;
+} directions[] = {
+    {@"Pan Left", NSLeftArrowFunctionKey, {-16, 0}},
+    {@"Pan Right", NSRightArrowFunctionKey, {16, 0}},
+    {@"Pan Up", NSUpArrowFunctionKey, {0, 16}},
+    {@"Pan Down", NSDownArrowFunctionKey, {0, -16}},
+};
+
 // The recorder uses top-left points on one display. AppKit uses bottom-left
 // points on the virtual desktop, including negative origins on other monitors.
 static NSRect desktopRect(NSRect screen, NSRect crop) {
@@ -91,7 +103,7 @@ static NSRect gripRect(NSRect crop, NSRect usable) {
 - (void)hide;
 - (void)beginAt:(NSPoint)point;
 - (void)moveTo:(NSPoint)point finished:(BOOL)finished;
-- (void)endDrag;
+- (void)endMovement;
 - (BOOL)dragging;
 @end
 
@@ -157,6 +169,7 @@ static NSRect gripRect(NSRect crop, NSRect usable) {
 
 @implementation PulseFrame {
     NSMutableArray<PulseFramePanel *> *_panels;
+    NSMenuItem *_captureMenu;
     NSRect _screen, _start;
     NSPoint _down;
     NSTimer *_watch;
@@ -165,6 +178,22 @@ static NSRect gripRect(NSRect crop, NSRect usable) {
 
 - (instancetype)init {
     if (!(self = [super init])) return nil;
+    // The panels never take focus. Keep shortcuts local to the frontmost
+    // recorder app, including when the grip cannot fit outside the crop.
+    _captureMenu = [[NSMenuItem alloc] initWithTitle:@"Capture" action:nil keyEquivalent:@""];
+    _captureMenu.submenu = [[NSMenu alloc] initWithTitle:_captureMenu.title];
+    NSMutableArray *actions = [NSMutableArray new];
+    __weak PulseFrame *owner = self;
+    for (NSUInteger i = 0; i < sizeof(directions) / sizeof(directions[0]); ++i) {
+        NSString *key = [NSString stringWithCharacters:&directions[i].key length:1];
+        NSMenuItem *item = [_captureMenu.submenu addItemWithTitle:directions[i].name
+            action:@selector(panFromMenu:) keyEquivalent:key];
+        item.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+        item.target = self;
+        item.tag = i;
+        [actions addObject:[[NSAccessibilityCustomAction alloc] initWithName:item.title
+            handler:^BOOL { return [owner pan:i]; }]];
+    }
     _panels = [NSMutableArray new];
     for (PulsePart part = Top; part <= Grip; ++part) {
         PulseFramePanel *panel = [[PulseFramePanel alloc] initWithContentRect:NSZeroRect
@@ -187,7 +216,8 @@ static NSRect gripRect(NSRect crop, NSRect usable) {
         if (part == Grip) {
             [view setAccessibilityElement:YES];
             [view setAccessibilityRole:NSAccessibilityHandleRole];
-            [view setAccessibilityLabel:@"Drag to pan the capture frame"];
+            [view setAccessibilityLabel:@"Capture frame"];
+            [view setAccessibilityCustomActions:actions];
         }
         panel.contentView = view;
         [_panels addObject:panel];
@@ -200,7 +230,7 @@ static NSRect gripRect(NSRect crop, NSRect usable) {
 - (void)screensChanged:(NSNotification *)notification {
     if (!_visible) return;
     BOOL finish = self.dragging;
-    [self endDrag];
+    [self endMovement];
     if ([self layout] && finish) {
         _moved(_token, (uint32_t)_crop.origin.x, (uint32_t)_crop.origin.y, true);
     }
@@ -221,6 +251,13 @@ static NSRect gripRect(NSRect crop, NSRect usable) {
         return NO;
     }
     _visible = YES;
+    if (!_captureMenu.menu) {
+        NSMenu *main = NSApp.mainMenu;
+        NSInteger index = NSApp.windowsMenu ? [main indexOfItemWithSubmenu:NSApp.windowsMenu] : -1;
+        [main insertItem:_captureMenu atIndex:index < 0 ? main.numberOfItems : index];
+    }
+    [_panels[Grip].contentView setAccessibilityValue:[NSString stringWithFormat:
+        @"%.0f points from left, %.0f points from top", _crop.origin.x, _crop.origin.y]];
     for (PulsePart part = Top; part <= Grip; ++part) {
         PulseFramePanel *panel = _panels[part];
         NSRect box = part == Grip ? gripRect(area, selected.visibleFrame) : borderRect(part, area, _screen);
@@ -238,16 +275,42 @@ static NSRect gripRect(NSRect crop, NSRect usable) {
 }
 
 - (void)hide {
-    [self endDrag];
+    [self endMovement];
     _visible = NO;
+    [_captureMenu.menu removeItem:_captureMenu];
     for (NSPanel *panel in _panels) [panel orderOut:nil];
+}
+
+- (void)panFromMenu:(NSMenuItem *)sender {
+    [self pan:sender.tag];
+}
+
+- (BOOL)pan:(NSUInteger)direction {
+    if (!_visible || self.dragging) return NO;
+    NSPoint origin = panOrigin(_screen, _crop, NSZeroPoint, directions[direction].step);
+    if (NSEqualPoints(origin, _crop.origin)) return NO;
+    _crop.origin = origin;
+    if (![self layout]) return NO;
+    _moved(_token, (uint32_t)origin.x, (uint32_t)origin.y, _recording);
+    // Send every step immediately, but only warm an idle stream once after
+    // key repeat stops. A drag, new selection or hidden frame cancels this.
+    if (!_recording) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(finishPan) object:nil];
+        [self performSelector:@selector(finishPan) withObject:nil afterDelay:0.2];
+    }
+    NSAccessibilityPostNotification(_panels[Grip].contentView, NSAccessibilityValueChangedNotification);
+    return YES;
+}
+
+- (void)finishPan {
+    if (!_recording) _moved(_token, (uint32_t)_crop.origin.x, (uint32_t)_crop.origin.y, true);
 }
 
 - (BOOL)dragging { return _watch != nil; }
 
 - (void)beginAt:(NSPoint)point {
     if (!_visible) return;
-    [self endDrag];
+    [self endMovement];
     _down = point;
     _start = _crop;
     [NSCursor.closedHandCursor set];
@@ -263,7 +326,7 @@ static NSRect gripRect(NSRect crop, NSRect usable) {
     if (!self.dragging) return;
     NSPoint origin = panOrigin(_screen, _start, _down, point);
     BOOL changed = !NSEqualPoints(_crop.origin, origin);
-    if (finished) [self endDrag];
+    if (finished) [self endMovement];
     if (changed) {
         _crop.origin = origin;
         if (![self layout]) return;
@@ -271,7 +334,8 @@ static NSRect gripRect(NSRect crop, NSRect usable) {
     if (changed || finished) _moved(_token, (uint32_t)origin.x, (uint32_t)origin.y, finished);
 }
 
-- (void)endDrag {
+- (void)endMovement {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(finishPan) object:nil];
     if (!_watch) return;
     [_watch invalidate];
     _watch = nil;
@@ -288,7 +352,7 @@ bool pulse_frame_show(uint64_t token, uint32_t display, uint32_t x, uint32_t y,
     if (!NSThread.isMainThread || !moved) return false;
     if (!frame) frame = [PulseFrame new];
     if (token != frame.token || display != frame.display ||
-        width != NSWidth(frame.crop) || height != NSHeight(frame.crop)) [frame endDrag];
+        width != NSWidth(frame.crop) || height != NSHeight(frame.crop)) [frame endMovement];
     frame.token = token;
     frame.display = display;
     frame.recording = recording;
