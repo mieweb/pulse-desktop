@@ -7,8 +7,9 @@
     <key>NSBonjourServices</key>
     <array>
         <string>_pulsecam-ptt._tcp</string>
+        <string>_pulse-edit._tcp</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Connect with your paired Pulse Cam phone to control a take and transfer its clip.</string>
+    <string>Use the local network for phone-controlled recording and to edit or host shared Pulses you join.</string>
 </dict>
 </plist>

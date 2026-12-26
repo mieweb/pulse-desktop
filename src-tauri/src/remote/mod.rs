@@ -74,6 +74,15 @@ pub fn active() -> bool {
         .map_or(true, |remote| remote.session().is_ok_and(|s| s.busy()))
 }
 
+// Reading a completed clip does not contend with pairing or a live preview.
+pub async fn recording() -> bool {
+    let session = REMOTE.lock().await.session();
+    match session {
+        Ok(session) => session.status().await.phase == "recording",
+        Err(_) => false,
+    }
+}
+
 fn dormant(phase: &'static str, message: Option<String>) -> Status {
     Status {
         phase,

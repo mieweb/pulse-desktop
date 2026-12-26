@@ -5,22 +5,56 @@ the red shutter or `Cmd+Shift+R`. Release to save the clip in `~/Movies/PushToHo
 The iPhone remote proof of concept works with the companion build of [Pulse Cam](https://github.com/mieweb/pulse).
 The Windows capture backend is still a stub.
 
+## Shared Pulses on Mac
+
+On macOS 14 or later, the unified build opens the shared editor in its own window inside
+Pulse Desktop. Quit the old Pulse Nearby app before opening **Shared Pulses**. Both use the
+same library in `~/Library/Application Support/Pulse Nearby`. Keep that directory, including
+`Access`, even after retiring the old app. Recorder projects stay in their original folders.
+
+1. Choose **Shared Pulses** in the recorder sidebar. Choose a saved project, or click
+   **Join a Pulse** and paste a private editor or Mac host invitation from Pulse on your
+   phone. Leave Pulse Desktop open to host authorized collaborators.
+2. To share a completed recording, use the people icon beside its Play button. Select the
+   destination in the shared editor, choose **Add to Pulse…**, then check the recording,
+   project and owner before confirming **Add Recording**. Cancel to keep the clip local.
+3. The shared project gets a copy of the complete recording. Removing a beat cannot recall
+   copies other editors received. Editing a shared beat leaves the recorder original intact.
+
+Desktop remote pairing grants recording access independently of project invitations.
+Personal **My Devices** browsing on Mac and automatic project mirroring remain future work.
+The [recorder before](docs/shared-pulses/recorder-before.png) and
+[recorder with Shared Pulses](docs/shared-pulses/recorder-after.png) show a 968 × 660 WebKit
+fixture with sample projects and simulated native responses.
+
 ## Build and run on Mac
 
 Install Xcode Command Line Tools, Node 24 with npm, Deno 2, and stable Rust. The production build
 uses the Xcode macOS SDK and the native ScreenCaptureKit and AVFoundation frameworks. The packaged
 Mac app uses the Developer ID Application identity for team `X5873NL7XM` in
 [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json). The signing certificate and private key
-must be available in the build machine’s keychain. From the workspace root run
+must be available in the build machine’s keychain. Check out [Pulse](https://github.com/mieweb/pulse)
+alongside this repository at a revision with `scripts/nearby-mac/DesktopWindow.swift`. Use
+the official Node 24 distribution with its license file. Run from the desktop workspace root,
+substituting the other checkout’s path for `../pulse` if needed.
 
 ```bash
 npm ci
-npm run tauri -- build --bundles app
-app=target/release/bundle/macos/pulse-desktop.app
+(cd ../pulse && npm ci)
+npm run build:mac -- ../pulse
+app="target/release/bundle/macos/Pulse Desktop.app"
+node scripts/check-mac.mjs ../pulse "$app"
 codesign --verify --strict --verbose=2 "$app"
 codesign -d -r- "$app"
 open "$app"
 ```
+
+The [packager](scripts/build-mac.mjs) builds the recorder, loads the shared SwiftUI editor
+as a signed library on demand and packages the collaboration service and native helpers.
+The [bundle check](scripts/check-mac.mjs) verifies the identities, helper signatures and
+module entry points, then imports synthetic media and reopens a temporary library. The
+standalone Tauri development command and ordinary Tauri build still work for recorder-only
+development. The recording interface remains available on macOS 12.3 and 13.
 
 The designated requirement should include `com.horner.pulse-desktop` and the signing team.
 Keeping these stable lets macOS recognize the same app after a rebuild. A local signed build
@@ -28,10 +62,10 @@ still needs separate notarization before public distribution.
 
 For development without the release certificate, use `npm run tauri -- dev`. To test a packaged
 app with another certificate, run `security find-identity -v -p codesigning` and pass a consistent
-local identity in a Tauri build override. Changing identities can require fresh consent.
+local identity to the build. Changing identities can require fresh consent.
 
 ```bash
-npm run tauri -- build --bundles app --config '{"bundle":{"macOS":{"signingIdentity":"Apple Development: Your Name (ID)"}}}'
+APPLE_SIGNING_IDENTITY="Apple Development: Your Name (ID)" npm run build:mac -- ../pulse
 ```
 
 The built app targets macOS 12.3 or later. The root `Cargo.lock` pins the native Tauri packages to

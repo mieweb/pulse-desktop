@@ -3,6 +3,10 @@ mod commands;
 mod remote;
 #[cfg(target_os = "macos")]
 mod thumbnails;
+#[cfg(target_os = "macos")]
+mod shared;
+#[cfg(target_os = "macos")]
+mod shared_clip;
 mod events;
 mod state;
 mod capture;
@@ -41,6 +45,12 @@ pub fn run() {
             remote::remote_stop_take,
             #[cfg(target_os = "macos")]
             thumbnails::clip_thumbnail,
+            #[cfg(target_os = "macos")]
+            shared::shared_pulses_available,
+            #[cfg(target_os = "macos")]
+            shared::open_shared_pulses,
+            #[cfg(target_os = "macos")]
+            shared::share_recorded_clip,
             commands::set_output_folder,
             commands::set_mic_enabled,
             commands::get_audio_devices,
@@ -157,6 +167,7 @@ pub fn run() {
         .run(|_app, event| {
             #[cfg(target_os = "macos")]
             if matches!(event, tauri::RunEvent::Exit) {
+                shared::stop();
                 tauri::async_runtime::block_on(remote::remote_close());
             }
         });

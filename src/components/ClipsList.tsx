@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Film, FolderPlus, GripVertical, Mic, Play, Plus, Redo2, Trash2, Undo2 } from 'lucide-react';
+import { Film, FolderPlus, GripVertical, Mic, Play, Plus, Redo2, Trash2, Undo2, UsersRound } from 'lucide-react';
 import type { ProjectTimeline, TimelineEntry } from '../types';
 import { useUndoRedo } from '../hooks/useUndoRedo';
 import { useActivity } from '../hooks/useActivity';
@@ -13,6 +13,8 @@ interface ClipsListProps {
   outputFolder: string;
   refreshKey?: string | number;
   onNewProject?: () => void;
+  onShareClip?: (clip: { project: string; filename: string }) => void;
+  shareDisabled?: boolean;
   onClipsUpdate: () => void;
   debugDragDrop?: boolean;
   debugAriaFocus?: boolean;
@@ -82,7 +84,7 @@ export default function ClipsList(props: ClipsListProps) {
 }
 
 function ProjectClips({
-  projectName, outputFolder, refreshKey, onClipsUpdate, debugAriaFocus, debugDragDrop,
+  projectName, outputFolder, refreshKey, onClipsUpdate, onShareClip, shareDisabled, debugAriaFocus, debugDragDrop,
 }: ClipsListProps & { projectName: string }) {
   const { updateActivity } = useActivity();
   const { state: clips, setState: setClips, canUndo, canRedo, undo, redo, clearHistory } = useUndoRedo<TimelineEntry[]>([]);
@@ -318,6 +320,19 @@ function ProjectClips({
                     >
                       <Play size={16} aria-hidden="true" />
                     </button>
+                    {onShareClip && (
+                      <button
+                        type="button" className="clip-button" disabled={shareDisabled}
+                        onClick={() => {
+                          updateActivity();
+                          onShareClip({ project: projectName, filename: clip.filename });
+                        }}
+                        title="Add to shared Pulse…" aria-label={`Add ${name} to shared Pulse…`}
+                        aria-haspopup="dialog"
+                      >
+                        <UsersRound size={16} aria-hidden="true" />
+                      </button>
+                    )}
                     <button
                       type="button" className="clip-button clip-delete" onClick={() => deleteClip(clip)}
                       title="Remove clip" aria-label={`Remove ${name}`}
