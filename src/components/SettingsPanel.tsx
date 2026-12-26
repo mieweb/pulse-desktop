@@ -109,7 +109,8 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
               </button>
             ))}
           </div>
-          {frame && <p>Drag inside the existing frame to move it, or draw a new one.</p>}
+          {isMac && <p>Drag the border or grip to pan. The frame is blue when ready and red while
+            recording. Its size stays fixed during a take.</p>}
           {!remoteActive && <button className="secondary-action" disabled={!frame || busy || locked}
             onClick={() => act(async () => {
               await invoke('clear_capture_region');

@@ -3,6 +3,7 @@ mod bonjour;
 mod server;
 mod trust;
 
+use crate::frame::{self, TakeFrame};
 use crate::state::{AppState, SelectedFrame};
 use screen_capture::{AudioSource, Recorder, RecordingConfig};
 use server::{Capture, Network, Session, Start, Status, Take};
@@ -124,7 +125,8 @@ async fn restore(app: AppHandle) -> Result<Remote, String> {
 }
 
 struct MacTake {
-    recorder: Recorder,
+    take_frame: TakeFrame,
+    recorder: Arc<std::sync::Mutex<Recorder>>,
     audio_source: AudioSource,
     destination: PathBuf,
     partial: PathBuf,
@@ -135,8 +137,10 @@ impl Take for MacTake {
         self.audio_source
     }
 
-    fn finish(mut self: Box<Self>) -> Result<PathBuf, String> {
-        self.recorder.stop()?;
+    fn finish(self: Box<Self>) -> Result<PathBuf, String> {
+        // Detach first so late drag events cannot race finalization or a new take.
+        drop(self.take_frame);
+        self.recorder.lock().unwrap().stop()?;
         if self.partial.metadata().map_err(|e| e.to_string())?.len() == 0 {
             return Err("The Mac did not produce any video frames".into());
         }
@@ -145,10 +149,8 @@ impl Take for MacTake {
     }
 }
 
-fn portrait(app: &AppHandle) -> Result<SelectedFrame, String> {
-    let state = app.state::<AppState>();
-    let frame = (*state.capture_region.lock().unwrap())
-        .ok_or("Choose a portrait capture frame on the Mac")?;
+fn portrait(selected: Option<SelectedFrame>) -> Result<SelectedFrame, String> {
+    let frame = selected.ok_or("Choose a portrait capture frame on the Mac")?;
     // The outline rounds CSS points to integer display coordinates at mouse-up.
     if frame.width < 20
         || frame.height < 20
@@ -157,6 +159,27 @@ fn portrait(app: &AppHandle) -> Result<SelectedFrame, String> {
         return Err("Choose a 9:16 frame on the Mac".into());
     }
     Ok(frame)
+}
+
+fn portrait_preview(
+    selection: impl Fn() -> (u64, Option<SelectedFrame>),
+    sample: impl FnOnce(SelectedFrame) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let (generation, selected) = selection();
+    let frame = portrait(selected)?;
+    let jpeg = sample(frame)?;
+    // A pan can move faster than a screenshot completes. Deliver that sample only
+    // while the same selection is still active, with just its origin allowed to move.
+    let (latest, selected) = selection();
+    let current = portrait(selected)?;
+    if latest != generation
+        || current.display_id != frame.display_id
+        || current.width != frame.width
+        || current.height != frame.height
+    {
+        return Err("The capture frame changed".into());
+    }
+    Ok(jpeg)
 }
 
 fn capture(app: AppHandle) -> Capture {
@@ -170,13 +193,10 @@ fn capture(app: AppHandle) -> Capture {
             AudioSource::selected(enabled, device.as_deref())
         }),
         preview: Arc::new(move || {
-            let frame = portrait(&app)?;
-            let jpeg = screen_capture::preview_jpeg(frame.display_id, frame.region())?;
-            // Discard an in-flight frame when the user moved or cleared the selection.
-            if portrait(&app)? != frame {
-                return Err("The capture frame changed".into());
-            }
-            Ok(jpeg)
+            portrait_preview(
+                || frame::snapshot(&app),
+                |frame| screen_capture::preview_jpeg(frame.display_id, frame.region()),
+            )
         }),
     }
 }
@@ -187,7 +207,8 @@ fn start_recorder(app: AppHandle) -> Start {
             return Err("Finish the desktop recording first.".into());
         }
         let state = app.state::<AppState>();
-        let frame = portrait(&app)?;
+        let mut take_frame = TakeFrame::begin(&app)?;
+        let frame = portrait(take_frame.selected())?;
         let root = state.output_folder.lock().unwrap().clone();
         let project = state
             .current_project
@@ -213,7 +234,10 @@ fn start_recorder(app: AppHandle) -> Start {
         let audio_source = config.audio_source();
         let mut recorder = Recorder::new(config)?;
         recorder.start()?;
+        let recorder = Arc::new(std::sync::Mutex::new(recorder));
+        take_frame.attach(&recorder);
         Ok(Box::new(MacTake {
+            take_frame,
             recorder,
             audio_source,
             destination,

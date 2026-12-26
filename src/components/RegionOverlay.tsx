@@ -279,6 +279,7 @@ export function RegionOverlay({
         <div className="instruction-panel">
           <h3>Choose capture area</h3>
           <p>{existing ? 'Drag inside the frame to move it, or draw a new frame.' : 'Drag to select the area to record.'}</p>
+          <p>After selecting, drag the border or grip to pan, even while recording.</p>
           {aspectRatio !== 'none' && (
             <p className="aspect-info">{aspectRatio} frame</p>
           )}

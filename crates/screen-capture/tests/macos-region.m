@@ -24,9 +24,12 @@ static void checkPreview(SCCaptureRegion region, const char *path) {
         int before = patternFilters;
         NSMutableData *jpeg = [NSMutableData dataWithLength:256 * 1024];
         size_t length = sc_preview_jpeg(CGMainDisplayID(), region, jpeg.mutableBytes, jpeg.length);
-        if (patternFilters != before + 1 || !length || length >= jpeg.length) {
-            fprintf(stderr, "No preview of the isolated pattern window\n");
-            exit(1);
+        if (length && patternFilters != before + 1) abort();
+        if (!length || length >= jpeg.length) {
+            // Keep checking the movie independently. An empty JPEG fails the
+            // preview check after the script has inspected both ends of the take.
+            fprintf(stderr, "No preview of the isolated pattern at (%u, %u)\n", region.x, region.y);
+            length = 0;
         }
         jpeg.length = length;
         if (![jpeg writeToFile:[NSString stringWithUTF8String:path] atomically:YES]) exit(1);
@@ -45,6 +48,9 @@ void rust_log_error(const char *s) { fprintf(stderr, "%s\n", s); }
     [NSColor.blueColor setFill]; NSRectFill(self.bounds);
     [NSColor.redColor setFill]; NSRectFill(NSMakeRect(60, 120, 90, 80));
     [NSColor.greenColor setFill]; NSRectFill(NSMakeRect(60, 40, 90, 80));
+    // A separate crop at (+100, -50) in display points has the colors reversed.
+    [NSColor.greenColor setFill]; NSRectFill(NSMakeRect(160, 170, 90, 80));
+    [NSColor.redColor setFill]; NSRectFill(NSMakeRect(160, 90, 90, 80));
 }
 @end
 
@@ -96,6 +102,19 @@ int main(int argc, const char **argv) {
                 if (patternFilters != before + 1) abort();
                 if (sc_recorder_start(rec)) { fprintf(stderr, "%s\n", sc_recorder_last_error(rec)); exit(1); }
                 [NSThread sleepForTimeInterval:0.6];
+                SCCaptureRegion resized = region;
+                resized.width++;
+                if (!sc_recorder_pan(rec, CGMainDisplayID(), resized)) abort();
+                for (int step = 0; step < 10; step++) {
+                    region.x += 10;
+                    region.y -= 5;
+                    if (sc_recorder_pan(rec, CGMainDisplayID(), region)) {
+                        fprintf(stderr, "Pan failed: %s\n", sc_recorder_last_error(rec));
+                        exit(1);
+                    }
+                    [NSThread sleepForTimeInterval:1.0 / 30];
+                }
+                if (patternFilters != before + 1) abort(); // The same isolated stream stayed active.
                 checkPreview(region, argv[3]);
                 [NSThread sleepForTimeInterval:0.6];
                 if (sc_recorder_stop(rec)) { fprintf(stderr, "%s\n", sc_recorder_last_error(rec)); exit(1); }

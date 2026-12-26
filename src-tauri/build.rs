@@ -2,9 +2,11 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/thumbnail.m");
         println!("cargo:rerun-if-changed=src/shared.m");
+        println!("cargo:rerun-if-changed=src/frame.m");
         cc::Build::new()
             .file("src/thumbnail.m")
             .file("src/shared.m")
+            .file("src/frame.m")
             .flag("-fobjc-arc")
             .compile("PulseThumbnail");
         // Rust links with -nodefaultlibs. AppKit availability guards and the

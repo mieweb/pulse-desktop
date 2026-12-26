@@ -60,6 +60,10 @@ SCRecorder* sc_recorder_create(
 // Returns 0 on success, non-zero on error
 int32_t sc_recorder_start(SCRecorder* recorder);
 
+// Synchronous on a worker. Serialize with start, stop and other pans.
+// The display and crop dimensions must match the original region recording.
+int32_t sc_recorder_pan(SCRecorder* recorder, uint32_t display_id, SCCaptureRegion region);
+
 // Stop recording
 // Returns 0 on success, non-zero on error
 int32_t sc_recorder_stop(SCRecorder* recorder);

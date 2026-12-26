@@ -122,6 +122,51 @@ async fn synthetic_phone_session() {
 }
 
 #[test]
+fn preview_continues_through_a_pan_but_never_crosses_selections() {
+    use crate::state::SelectedFrame;
+    use std::cell::Cell;
+
+    let start = SelectedFrame {
+        display_id: 1,
+        x: 100,
+        y: 90,
+        width: 360,
+        height: 640,
+    };
+    let moved = SelectedFrame {
+        x: 300,
+        y: 40,
+        ..start
+    };
+    let during_sample = |next| {
+        let selection = Cell::new((5, Some(start)));
+        super::portrait_preview(
+            || selection.get(),
+            |frame| {
+                assert_eq!(frame, start);
+                selection.set(next);
+                Ok(vec![7])
+            },
+        )
+    };
+    assert_eq!(during_sample((5, Some(moved))).unwrap(), vec![7]);
+    assert!(during_sample((6, Some(start))).is_err());
+    assert!(during_sample((5, None)).is_err());
+    let other_display = SelectedFrame {
+        display_id: 2,
+        ..start
+    };
+    assert!(during_sample((5, Some(other_display))).is_err());
+    let resized = SelectedFrame {
+        width: 180,
+        height: 320,
+        ..start
+    };
+    assert!(during_sample((5, Some(resized))).is_err());
+    assert!(super::portrait_preview(|| (6, None), |_| panic!("no frame to sample")).is_err());
+}
+
+#[test]
 fn only_the_source_category_reaches_the_phone() {
     for (enabled, device, expected) in [
         (false, Some(screen_capture::SYSTEM_AUDIO_ID), "off"),

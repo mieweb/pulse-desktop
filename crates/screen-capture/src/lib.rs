@@ -268,6 +268,19 @@ impl Recorder {
         Ok(())
     }
     
+    /// Pan a running Mac recording on a blocking worker. The origin is in
+    /// display-local points. Keep the same display, width and height throughout
+    /// the take, and only publish the new position once this returns success.
+    #[cfg(target_os = "macos")]
+    pub fn pan_to(&mut self, display_id: u32, region: CaptureRegion) -> Result<(), String> {
+        if self.state != RecordingState::Recording {
+            return Err("Recorder is not recording".into());
+        }
+        self.native.pan_to(display_id, region)?;
+        self.config.region = Some(region);
+        Ok(())
+    }
+
     /// Stop recording and finalize the video file
     pub fn stop(&mut self) -> Result<(PathBuf, f64), String> {
         if self.state != RecordingState::Recording {

@@ -32,6 +32,17 @@ static LOCAL_SHUTTER: Mutex<LocalShutter> = Mutex::new(LocalShutter::Idle);
 enum ShutterInput {
     Shortcut,
     Button,
+    HandsFree,
+}
+
+impl ShutterInput {
+    fn webview(hands_free: Option<bool>) -> Self {
+        if hands_free.unwrap_or(false) {
+            Self::HandsFree
+        } else {
+            Self::Button
+        }
+    }
 }
 
 enum LocalShutter {
@@ -41,6 +52,11 @@ enum LocalShutter {
 }
 
 impl LocalShutter {
+    fn focus_lost(&mut self) {
+        // Only a held button can lose its pointer-up when the user switches apps.
+        self.release(ShutterInput::Button);
+    }
+
     fn press(&mut self, input: ShutterInput) -> Result<oneshot::Receiver<()>, String> {
         if !matches!(self, Self::Idle) {
             return Err("Finish the current recording first.".into());
@@ -152,7 +168,12 @@ async fn record_local_take(
     pressed_at: Instant,
 ) -> Result<(), (&'static str, String)> {
     let state = app.state::<AppState>();
-    let region = *state.capture_region.lock().unwrap();
+    #[cfg(target_os = "macos")]
+    let mut take_frame = crate::frame::TakeFrame::begin(app).map_err(|e| ("CAPTURE_ERROR", e))?;
+    #[cfg(target_os = "macos")]
+    let region = take_frame.selected();
+    #[cfg(not(target_os = "macos"))]
+    let region = state.capture_region.lock().unwrap().selected;
     let project = state.current_project.lock().unwrap().clone().ok_or((
         "CAPTURE_ERROR",
         "Select a project before recording.".to_owned(),
@@ -194,6 +215,8 @@ async fn record_local_take(
         .start_recording(region)
         .await
         .map_err(|e| ("CAPTURE_ERROR", e))?;
+    #[cfg(target_os = "macos")]
+    capturer.attach_frame(&mut take_frame);
     *state.last_activity.lock().unwrap() = Instant::now();
     let elapsed = pressed_at.elapsed();
     if elapsed.as_millis() > HOTKEY_TO_RECORDING_THRESHOLD_MS {
@@ -201,6 +224,8 @@ async fn record_local_take(
     }
 
     let _ = released.await;
+    #[cfg(target_os = "macos")]
+    drop(take_frame);
     let _ = events::emit_status(app, "saving");
     let (path, duration_seconds) = capturer
         .stop_recording()
@@ -268,7 +293,14 @@ mod shutter_tests {
 
     #[test]
     fn only_the_input_that_pressed_can_release() {
-        for (owner, other) in [(Button, Shortcut), (Shortcut, Button)] {
+        for (owner, other) in [
+            (Button, Shortcut),
+            (Shortcut, Button),
+            (HandsFree, Button),
+            (Button, HandsFree),
+            (HandsFree, Shortcut),
+            (Shortcut, HandsFree),
+        ] {
             let mut shutter = LocalShutter::Idle;
             let mut stop = shutter.press(owner).unwrap();
             assert!(shutter.press(other).is_err());
@@ -277,6 +309,25 @@ mod shutter_tests {
             assert_eq!(stop.try_recv(), Err(TryRecvError::Empty));
             shutter.release(owner);
             assert_eq!(stop.try_recv(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn losing_focus_releases_only_a_held_button_and_stop_can_be_retried() {
+        use super::ShutterInput;
+        assert_eq!(ShutterInput::webview(None), Button);
+        for hands_free in [false, true] {
+            let mut shutter = LocalShutter::Idle;
+            let owner = ShutterInput::webview(Some(hands_free));
+            let mut stop = shutter.press(owner).unwrap();
+            shutter.focus_lost();
+            if hands_free {
+                assert_eq!(stop.try_recv(), Err(TryRecvError::Empty));
+                shutter.release(owner);
+            }
+            assert_eq!(stop.try_recv(), Ok(()));
+            shutter.release(owner);
+            assert!(matches!(shutter, LocalShutter::Finishing));
         }
     }
 
@@ -353,6 +404,21 @@ pub async fn set_audio_device(app: AppHandle, device_id: String, state: State<'_
     Ok(())
 }
 
+// Do not recreate a stream on every mouse event. A local start always checks
+// the prepared configuration against the current selection before reusing it.
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_moved_frame(app: AppHandle) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if local_recording() || crate::remote::active() || state.capturer.lock().unwrap().is_none() {
+            return;
+        }
+        if let Err(error) = tauri::async_runtime::block_on(reinitialize_capturer_if_needed(state)) {
+            warn!("Could not warm the moved frame: {error}");
+        }
+    });
+}
+
 /// Helper function to re-initialize capturer when settings change
 async fn reinitialize_capturer_if_needed(state: State<'_, AppState>) -> Result<(), String> {
     let current_project = {
@@ -387,7 +453,7 @@ async fn reinitialize_capturer_if_needed(state: State<'_, AppState>) -> Result<(
         let capture_region = {
             let region = state.capture_region.lock()
                 .map_err(|e| format!("Failed to lock capture_region: {}", e))?;
-            *region
+            region.selected
         };
         
         // Create and pre-initialize new capturer
@@ -455,13 +521,13 @@ pub async fn init_hotkey() -> Result<String, String> {
 
 /// Keep press and release synchronous at the IPC boundary so quick taps stay ordered.
 #[tauri::command]
-pub fn start_recording(app: AppHandle) -> Result<(), String> {
-    press_shutter(&app, ShutterInput::Button)
+pub fn start_recording(app: AppHandle, hands_free: Option<bool>) -> Result<(), String> {
+    press_shutter(&app, ShutterInput::webview(hands_free))
 }
 
 #[tauri::command]
-pub fn stop_recording() {
-    release_shutter(ShutterInput::Button);
+pub fn stop_recording(hands_free: Option<bool>) {
+    release_shutter(ShutterInput::webview(hands_free));
 }
 
 /// Performance settings structure
@@ -600,11 +666,11 @@ pub async fn set_capture_region(
     let frame = display_frame(&window, screen_capture::CaptureRegion { x, y, width, height })?;
     #[cfg(not(target_os = "macos"))]
     let frame = SelectedFrame { display_id: 0, x, y, width, height };
-    {
-        let mut region = state.capture_region.lock().unwrap();
-        *region = Some(frame);
-        info!("📏 Capture region set: {}x{} at ({}, {})", width, height, x, y);
-    }
+    #[cfg(target_os = "macos")]
+    crate::frame::select(&app, Some(frame))?;
+    #[cfg(not(target_os = "macos"))]
+    { state.capture_region.lock().unwrap().selected = Some(frame); }
+    info!("📏 Capture region set: {}x{} at ({}, {})", width, height, x, y);
     
     // Re-initialize capturer with new region
     if let Err(error) = reinitialize_capturer_if_needed(state).await {
@@ -619,11 +685,11 @@ pub async fn set_capture_region(
 #[tauri::command]
 pub async fn clear_capture_region(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if local_recording() { return Err("Stop recording before reframing.".into()); }
-    {
-        let mut region = state.capture_region.lock().unwrap();
-        *region = None;
-        info!("🖥️ Capture region cleared - using full screen");
-    }
+    #[cfg(target_os = "macos")]
+    crate::frame::select(&app, None)?;
+    #[cfg(not(target_os = "macos"))]
+    { state.capture_region.lock().unwrap().selected = None; }
+    info!("🖥️ Capture region cleared - using full screen");
     
     // Re-initialize capturer for full screen
     if let Err(error) = reinitialize_capturer_if_needed(state).await {
@@ -640,7 +706,7 @@ pub async fn get_capture_region(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Option<(u32, u32, u32, u32)>, String> {
-    let Some(frame) = *state.capture_region.lock().map_err(|e| e.to_string())? else {
+    let Some(frame) = state.capture_region.lock().map_err(|e| e.to_string())?.selected else {
         return Ok(None);
     };
     #[cfg(target_os = "macos")]
@@ -691,10 +757,27 @@ pub async fn open_region_selector(
     .focused(true)
     .build()
     .map_err(|e| format!("Failed to create region selector window: {}", e))?;
-    window.set_position(*monitor.position()).map_err(|e| e.to_string())?;
-    window.set_size(*monitor.size()).map_err(|e| e.to_string())?;
-    window.show().map_err(|e| e.to_string())?;
-    window.set_focus().map_err(|e| e.to_string())
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(error) = crate::frame::selecting(&app, true) {
+            let _ = window.destroy();
+            return Err(error);
+        }
+        let host = app.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let _ = crate::frame::selecting(&host, false);
+            }
+        });
+    }
+    let result = window.set_position(*monitor.position())
+        .and_then(|_| window.set_size(*monitor.size()))
+        .and_then(|_| window.show())
+        .and_then(|_| window.set_focus());
+    if result.is_err() {
+        let _ = window.destroy();
+    }
+    result.map_err(|e| e.to_string())
 }
 
 /// Close the region selector window
@@ -1050,7 +1133,7 @@ pub async fn set_current_project(project_name: String, app: AppHandle, state: St
     
     let capture_region = {
         let region = state.capture_region.lock().map_err(|e| format!("Failed to lock capture_region: {}", e))?;
-        *region
+        region.selected
     };
     
     let capturer_create_time = start_time.elapsed();
@@ -1818,8 +1901,7 @@ pub fn setup_window_focus_listeners(app_handle: AppHandle) {
                         // Window gained focus - handle sync
                         handle_window_focus_gained_sync(app_clone);
                     } else {
-                        // A webview can lose the matching pointer-up on focus loss.
-                        release_shutter(ShutterInput::Button);
+                        LOCAL_SHUTTER.lock().unwrap().focus_lost();
                         // Window lost focus - handle sync
                         handle_window_focus_lost_sync(app_clone);
                     }

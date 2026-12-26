@@ -162,6 +162,9 @@ API_AVAILABLE(macos(12.3))
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic, strong) SCContentFilter *filter;
 @property (nonatomic, strong) SCStreamConfiguration *streamConfig;
+@property (nonatomic, assign) CGDirectDisplayID regionDisplayID;
+@property (nonatomic, assign) CGSize displaySize;
+@property (atomic, assign) BOOL panTimedOut;
 @property (nonatomic, strong) AVAssetWriter *assetWriter;
 @property (nonatomic, strong) AVAssetWriterInput *videoInput;
 @property (nonatomic, strong) AVAssetWriterInput *audioInput;
@@ -190,12 +193,30 @@ API_AVAILABLE(macos(12.3))
                    audioSource:(SCAudioSource)audioSource
                 audioDeviceID:(const char*)audioDeviceID;
 - (int32_t)start;
+- (int32_t)panTo:(SCCaptureRegion)region displayID:(uint32_t)displayID bounds:(CGSize)bounds;
 - (int32_t)stop;
 - (double)duration;
 
 @end
 
 @implementation SCRecorderImpl
+
+// Always use the take's encoding dimensions, timing, cursor and audio settings.
+// ScreenCaptureKit can keep the previous configuration while a pan is pending.
+- (SCStreamConfiguration *)configurationForSource:(CGRect)source cursor:(BOOL)cursor {
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    config.width = _width;
+    config.height = _height;
+    config.minimumFrameInterval = CMTimeMake(1, _fps);
+    config.queueDepth = 5;
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.showsCursor = cursor;
+    config.sourceRect = source;
+    if (@available(macOS 13.0, *)) {
+        if (_audioSource == SCAudioSystem) configureSystemAudio(config);
+    }
+    return config;
+}
 
 - (BOOL)configurePath:(const char*)path
                         region:(const SCCaptureRegion*)region
@@ -219,6 +240,8 @@ API_AVAILABLE(macos(12.3))
             _lastError = @"The selected display or frame changed. Choose the frame again.";
             return NO;
         }
+        _regionDisplayID = region ? selectedID : 0;
+        _displaySize = localBounds.size;
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(selectedID);
         CGFloat scale = mode && CGDisplayModeGetWidth(mode) ?
             (CGFloat)CGDisplayModeGetPixelWidth(mode) / CGDisplayModeGetWidth(mode) : 1;
@@ -310,18 +333,7 @@ API_AVAILABLE(macos(12.3))
                 return;
             }
 
-            // Configure stream
-            _streamConfig = [[SCStreamConfiguration alloc] init];
-            _streamConfig.width = _width;
-            _streamConfig.height = _height;
-            _streamConfig.minimumFrameInterval = CMTimeMake(1, _fps);
-            _streamConfig.queueDepth = 5;
-            _streamConfig.pixelFormat = kCVPixelFormatType_32BGRA;
-            _streamConfig.showsCursor = cursor;
-            _streamConfig.sourceRect = source;
-            if (@available(macOS 13.0, *)) {
-                if (audioSource == SCAudioSystem) configureSystemAudio(_streamConfig);
-            }
+            _streamConfig = [self configurationForSource:source cursor:cursor];
             
             // Create stream (but don't start it yet)
             _stream = [[SCStream alloc] initWithFilter:_filter
@@ -413,6 +425,43 @@ API_AVAILABLE(macos(12.3))
     // Wait for completion
     dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
     return result;
+}
+
+- (int32_t)panTo:(SCCaptureRegion)region displayID:(uint32_t)displayID bounds:(CGSize)bounds {
+    if (!_isRecording || !_stream || !_regionDisplayID) {
+        _lastError = @"Start a region recording before panning.";
+        return -1;
+    }
+    if (self.panTimedOut) return -1;
+    CGRect source = CGRectMake(region.x, region.y, region.width, region.height);
+    CGRect current = _streamConfig.sourceRect;
+    if (displayID != _regionDisplayID || !CGSizeEqualToSize(bounds, _displaySize) ||
+        !CGSizeEqualToSize(source.size, current.size) || !validSource(source, bounds)) {
+        _lastError = @"Keep the same frame size and stay on the selected display.";
+        return -1;
+    }
+    if (CGRectEqualToRect(source, current)) return 0;
+
+    SCStreamConfiguration *next = [self configurationForSource:source cursor:_streamConfig.showsCursor];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block BOOL applied = NO;
+    [_stream updateConfiguration:next completionHandler:^(NSError *error) {
+        applied = error == nil;
+        dispatch_semaphore_signal(done);
+    }];
+    // Never block Stop indefinitely. A late callback cannot touch this recorder.
+    // Freeze at the last known image if the actual crop becomes uncertain.
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC))) {
+        self.panTimedOut = YES;
+        _lastError = @"Moving the capture frame timed out. Video is frozen. Stop this take and try again.";
+        return -1;
+    }
+    if (!applied) {
+        _lastError = @"The Mac could not move the capture frame. Try again.";
+        return -1;
+    }
+    _streamConfig = next;
+    return 0;
 }
 
 - (int32_t)stop {
@@ -581,7 +630,7 @@ API_AVAILABLE(macos(12.3))
             return;
         }
     }
-    if (type == SCStreamOutputTypeScreen && _isRecording) {
+    if (type == SCStreamOutputTypeScreen && _isRecording && !self.panTimedOut) {
         // Idle and transition notifications can be valid CMSampleBuffers with no image.
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
         NSNumber *status = attachments.firstObject[SCStreamFrameInfoStatus];
@@ -681,6 +730,15 @@ int32_t sc_recorder_start(SCRecorder* recorder) {
         if (!recorder) return -1;
         SCRecorderImpl *impl = (__bridge SCRecorderImpl*)(recorder->impl);
         return [impl start];
+    }
+}
+
+API_AVAILABLE(macos(12.3))
+int32_t sc_recorder_pan(SCRecorder* recorder, uint32_t displayID, SCCaptureRegion region) {
+    @autoreleasepool {
+        if (!recorder) return -1;
+        SCRecorderImpl *impl = (__bridge SCRecorderImpl*)(recorder->impl);
+        return [impl panTo:region displayID:displayID bounds:CGDisplayBounds(displayID).size];
     }
 }
 

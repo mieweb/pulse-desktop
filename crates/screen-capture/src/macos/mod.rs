@@ -90,6 +90,13 @@ impl NativeRecorder {
         }
     }
     
+    pub fn pan_to(&mut self, display_id: u32, region: crate::CaptureRegion) -> Result<(), String> {
+        self.recorder
+            .as_mut()
+            .ok_or("Recorder not initialized")?
+            .pan_to(display_id, region)
+    }
+
     pub fn stop(&mut self) -> Result<(PathBuf, f64), String> {
         if let Some(recorder) = &mut self.recorder {
             // Stop the recorder first

@@ -52,6 +52,12 @@ extern "C" {
     // Start recording
     // Returns 0 on success, non-zero on error
     pub fn sc_recorder_start(recorder: *mut SCRecorder) -> i32;
+
+    pub fn sc_recorder_pan(
+        recorder: *mut SCRecorder,
+        display_id: u32,
+        region: crate::CaptureRegion,
+    ) -> i32;
     
     // Stop recording
     // Returns 0 on success, non-zero on error
@@ -185,6 +191,14 @@ impl ScreenCaptureRecorder {
         Ok(())
     }
     
+    pub fn pan_to(&mut self, display_id: u32, region: crate::CaptureRegion) -> Result<(), String> {
+        // Exclusive access serializes updates with each other and with Stop.
+        if unsafe { sc_recorder_pan(self.recorder, display_id, region) } != 0 {
+            return Err(self.get_error());
+        }
+        Ok(())
+    }
+
     pub fn stop(&mut self) -> Result<(), String> {
         let result = unsafe { sc_recorder_stop(self.recorder) };
         if result != 0 {

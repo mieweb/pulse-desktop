@@ -76,9 +76,15 @@ documentation tests run `cargo test --workspace --locked` from the same director
 To exercise native capture on a logged-in Mac with an awake display, run
 `crates/screen-capture/tests/macos-region.sh` from a terminal with screen recording permission.
 This check uses Xcode, Python 3, FFmpeg and ffprobe. It records a generated color pattern, decodes
-the resulting MP4, and checks the off-center crop, frame proportions and duration of a static take.
-On macOS 14 and later it also verifies the same crop in the 270 × 480 preview before and during
-recording. All capture in the check is restricted to the test window.
+the resulting MP4 and checks the initial, intermediate and final crops of a single pan,
+the frame proportions and the duration. On macOS 14 and later it checks the 270 × 480 preview
+before and during recording. All capture in the check is restricted to the test window.
+
+For checks without screen access, run `bash crates/screen-capture/tests/macos-preview.sh`.
+It checks the crop, stream updates, rejected moves and timeouts. The [frame geometry
+test](src-tauri/tests/macos-frame.m) covers display coordinates, grip placement and edge clamping.
+Run the compile command at the top of that file and run the resulting executable.
+
 Run `crates/screen-capture/tests/macos-microphone.sh` with the same tools to check audio sample
 timing, synchronization and decoded AAC tone quality. On macOS 13 and later it also exercises
 the ScreenCaptureKit audio callback with separate left and right tones. These tests use generated
@@ -90,6 +96,32 @@ Choose **New project** or select an existing project in the sidebar. The capture
 current frame and audio source. Open **Full screen** to select a portrait, landscape or freeform area.
 Drag within an existing frame to move it, draw a new one to resize, or press Escape to cancel.
 The size shown is in display points. The saved file uses the display's pixel scale.
+
+### Pan while recording
+
+1. Choose a frame smaller than the display. The blue outline shows what you will record.
+   Drag **Drag to pan** or an outside edge to position it. Click through the center to use
+   the application underneath.
+2. Click **Start hands-free** beneath the shutter. Once the frame turns red, drag the grip
+   or border to pan while you speak. You can switch apps while recording. Click **Stop and save**
+   in Pulse Desktop to finish. You can also hold **⌘⇧R** and release to save.
+3. For an iPhone-controlled take, choose **9:16**, hold the shutter on the phone and drag
+   on the Mac. The phone preview follows the selected area. Moving the frame can expose
+   different content to a paired phone, even while it is previewing before a take.
+
+The frame stays on the same display and keeps its size throughout the take. The last
+accepted position becomes the next starting point. Choose **Use full screen** to remove the
+outline when the remote is inactive. Pulse excludes its own windows, including the frame
+and grip, from recordings and phone previews.
+
+<img src="docs/live-pan/capture-frame.png" width="490" alt="The Drag to pan handle above the blue ready frame and red recording frame">
+
+These native frame samples use plain test backgrounds. The [previous shutter](docs/live-pan/before.png),
+[ready state](docs/live-pan/ready.png) and [recording controls](docs/live-pan/recording.png)
+use sample projects and simulated WebKit responses.
+
+### Audio
+
 Use **Mic on** or **Mic off** to toggle recording audio. The adjacent arrow opens
 **Audio settings**. Choose an **Audio source** for this session.
 

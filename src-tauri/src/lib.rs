@@ -2,6 +2,8 @@ mod commands;
 #[cfg(target_os = "macos")]
 mod remote;
 #[cfg(target_os = "macos")]
+mod frame;
+#[cfg(target_os = "macos")]
 mod thumbnails;
 #[cfg(target_os = "macos")]
 mod shared;
@@ -167,6 +169,7 @@ pub fn run() {
         .run(|_app, event| {
             #[cfg(target_os = "macos")]
             if matches!(event, tauri::RunEvent::Exit) {
+                frame::hide();
                 shared::stop();
                 tauri::async_runtime::block_on(remote::remote_close());
             }
