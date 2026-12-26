@@ -40,6 +40,8 @@ mod macos;
 mod windows;
 
 #[cfg(target_os = "macos")]
+pub use macos::bridge::StopMarker;
+#[cfg(target_os = "macos")]
 use macos::NativeRecorder;
 #[cfg(target_os = "windows")]
 use windows::NativeRecorder;
@@ -279,6 +281,15 @@ impl Recorder {
         self.native.pan_to(display_id, region)?;
         self.config.region = Some(region);
         Ok(())
+    }
+
+    /// Obtain a release signal before handing the recorder to a pan worker.
+    #[cfg(target_os = "macos")]
+    pub fn stop_marker(&self) -> Option<StopMarker> {
+        if self.state != RecordingState::Recording {
+            return None;
+        }
+        self.native.stop_marker()
     }
 
     /// Stop recording and finalize the video file

@@ -260,6 +260,7 @@ fn run_worker(app: AppHandle, token: u64) {
 pub struct TakeFrame {
     app: AppHandle,
     selected: Option<SelectedFrame>,
+    stop_marker: Option<screen_capture::StopMarker>,
 }
 
 impl TakeFrame {
@@ -268,6 +269,7 @@ impl TakeFrame {
         Ok(Self {
             app: app.clone(),
             selected,
+            stop_marker: None,
         })
     }
 
@@ -276,6 +278,7 @@ impl TakeFrame {
     }
 
     pub fn attach(&mut self, recorder: &Arc<Mutex<Recorder>>) {
+        self.stop_marker = recorder.lock().unwrap().stop_marker();
         let (token, wake) = with_area(&self.app, |area| {
             let take = area.pan.take.as_mut().unwrap();
             take.recorder = Some(Arc::downgrade(recorder));
@@ -290,6 +293,11 @@ impl TakeFrame {
 
 impl Drop for TakeFrame {
     fn drop(&mut self) {
+        // Local release and remote Stop share this path. End the media timeline
+        // before waiting for a pan, while keeping the recorder alive to finalize.
+        if let Some(marker) = self.stop_marker.take() {
+            marker.mark();
+        }
         let recorder = with_area(&self.app, |area| {
             let take = area.pan.take.as_mut()?;
             take.closing = true;

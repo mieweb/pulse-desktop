@@ -173,6 +173,8 @@ API_AVAILABLE(macos(12.3))
 @property (nonatomic, strong) NSString *lastError;
 @property (nonatomic, strong) NSString *audioDeviceID;  // User-selected audio device ID
 @property (nonatomic, assign) NSTimeInterval startTime;
+// Written at shutter release, possibly while another worker is waiting for a pan.
+@property (atomic, assign) NSTimeInterval stopTime;
 @property (nonatomic, assign) CMTime firstFrameTime;
 @property (nonatomic, assign) BOOL hasFirstFrame;
 @property (nonatomic, assign) CMSampleBufferRef lastVideoFrame;
@@ -464,6 +466,12 @@ API_AVAILABLE(macos(12.3))
     return 0;
 }
 
+- (void)markStop {
+    @synchronized (self) {
+        if (!self.stopTime) self.stopTime = NSProcessInfo.processInfo.systemUptime;
+    }
+}
+
 - (int32_t)stop {
     if (!_isRecording) {
         _lastError = @"Not recording";
@@ -474,7 +482,8 @@ API_AVAILABLE(macos(12.3))
     dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
     __block int32_t result = 0;
     
-    NSTimeInterval heldDuration = NSProcessInfo.processInfo.systemUptime - _startTime;
+    [self markStop]; // Also covers callers that stop without a pending pan.
+    NSTimeInterval heldDuration = self.stopTime - _startTime;
     [_stream stopCaptureWithCompletionHandler:^(NSError *error) {
         if (error) {
             weakSelf.lastError = [NSString stringWithFormat:@"Failed to stop capture: %@", error.localizedDescription];
@@ -526,7 +535,8 @@ API_AVAILABLE(macos(12.3))
 
 - (double)duration {
     if (_isRecording) {
-        return NSProcessInfo.processInfo.systemUptime - _startTime;
+        NSTimeInterval end = self.stopTime ?: NSProcessInfo.processInfo.systemUptime;
+        return end - _startTime;
     } else if (_finalDuration > 0) {
         return _finalDuration;
     }
@@ -582,7 +592,7 @@ API_AVAILABLE(macos(12.3))
 // Retain the incoming PCM format, including ScreenCaptureKit's non-interleaved Float32
 // channels. AVAssetWriter converts it to AAC on the same clock as the screen frames.
 - (void)appendAudio:(CMSampleBufferRef)sampleBuffer {
-    if (!_isRecording || !_audioInput.readyForMoreMediaData || !CMSampleBufferDataIsReady(sampleBuffer)) {
+    if (!_isRecording || self.stopTime || !_audioInput.readyForMoreMediaData || !CMSampleBufferDataIsReady(sampleBuffer)) {
         return;
     }
 
@@ -630,7 +640,7 @@ API_AVAILABLE(macos(12.3))
             return;
         }
     }
-    if (type == SCStreamOutputTypeScreen && _isRecording && !self.panTimedOut) {
+    if (type == SCStreamOutputTypeScreen && _isRecording && !self.stopTime && !self.panTimedOut) {
         // Idle and transition notifications can be valid CMSampleBuffers with no image.
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
         NSNumber *status = attachments.firstObject[SCStreamFrameInfoStatus];
@@ -739,6 +749,15 @@ int32_t sc_recorder_pan(SCRecorder* recorder, uint32_t displayID, SCCaptureRegio
         if (!recorder) return -1;
         SCRecorderImpl *impl = (__bridge SCRecorderImpl*)(recorder->impl);
         return [impl panTo:region displayID:displayID bounds:CGDisplayBounds(displayID).size];
+    }
+}
+
+API_AVAILABLE(macos(12.3))
+void sc_recorder_mark_stop(SCRecorder* recorder) {
+    @autoreleasepool {
+        if (!recorder) return;
+        SCRecorderImpl *impl = (__bridge SCRecorderImpl*)(recorder->impl);
+        [impl markStop];
     }
 }
 

@@ -12,12 +12,14 @@ void rust_log_error(const char *s) { fprintf(stderr, "%s\n", s); }
 @property CMTime expectedTime;
 @property CMTime expectedDuration;
 @property unsigned appended;
+@property unsigned attempts;
 @property unsigned timingErrors;
 @end
 
 @implementation CheckedInput
 - (BOOL)isReadyForMoreMediaData { return self.writerInput.readyForMoreMediaData; }
 - (BOOL)appendSampleBuffer:(CMSampleBufferRef)buffer {
+    self.attempts++;
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(buffer);
     CMTime duration = CMSampleBufferGetDuration(buffer);
     if (CMTimeCompare(pts, self.expectedTime) || CMTimeCompare(duration, self.expectedDuration)) {
@@ -152,6 +154,13 @@ int main(int argc, const char **argv) {
                 [recorder stream:recorder.stream didOutputSampleBuffer:buffer ofType:SCStreamOutputTypeAudio];
             }
             [recorder captureOutput:output didOutputSampleBuffer:buffer fromConnection:connection];
+            if (offset + n == rate) {
+                // No more microphone or system audio may enter the MP4 while a pan drains.
+                SCRecorder handle = { (__bridge void *)recorder };
+                sc_recorder_mark_stop(&handle);
+                [recorder appendAudio:buffer];
+                assert(input.attempts == count + 1);
+            }
             CFRelease(buffer);
             count++;
         }

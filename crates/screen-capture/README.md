@@ -76,6 +76,12 @@ in place. If the system fails to acknowledge the move within one second, the rec
 freezes video at the last frame to avoid capturing an uncertain area. Stop the take to
 finalize it.
 
+After starting the take, get a `StopMarker` from `recorder.stop_marker()` before sharing
+the recorder with the pan worker. At shutter release or remote Stop, call `marker.mark()`
+before waiting for an in-flight update. This sets the MP4 end time and stops accepting
+new video and audio samples. Once the update returns, call `recorder.stop()` to finalize
+the file. Each take uses a new recorder and marker.
+
 ## Recording audio
 
 For microphone recording, enable `capture_microphone` and leave `microphone_device_id` unset
@@ -98,8 +104,8 @@ an invalid display or crop, or a busy or slow capture returns an error. The call
 waits up to one second for ScreenCaptureKit.
 
 Run `bash tests/macos-preview.sh` to check crop bounds, live pan acknowledgments and errors,
-preservation of stream settings and the JPEG encoder on synthetic input. This test opens
-no display and needs no capture permission.
+preservation of stream settings, the MP4 end time when a pan stalls, and the JPEG encoder
+on synthetic input. This test opens no display and needs no capture permission.
 
 For an integration check, run `bash tests/macos-region.sh` from a terminal that already has
 Screen Recording access. An isolated window draws red and green bands surrounded by blue.

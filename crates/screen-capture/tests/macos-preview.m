@@ -11,19 +11,35 @@ void rust_log_error(const char *s) {}
 @interface PanStream : NSObject
 @property NSUInteger updates;
 @property BOOL reject;
-@property BOOL stall;
+@property SCRecorder *releaseDuringPan;
 @property (copy) void (^lateReply)(NSError *);
 @end
 
 @implementation PanStream
 - (void)updateConfiguration:(SCStreamConfiguration *)config completionHandler:(void (^)(NSError *))reply {
     self.updates++;
-    if (self.stall) {
+    if (self.releaseDuringPan) {
+        sc_recorder_mark_stop(self.releaseDuringPan);
         self.lateReply = reply;
         return;
     }
     NSError *error = self.reject ? [NSError errorWithDomain:@"test" code:1 userInfo:nil] : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ reply(error); });
+}
+- (void)stopCaptureWithCompletionHandler:(void (^)(NSError *))reply { reply(nil); }
+@end
+
+// Inspect the exact MP4 session boundary without opening an encoder.
+@interface PanWriter : NSObject
+@property CMTime end;
+@property AVAssetWriterStatus status;
+@end
+
+@implementation PanWriter
+- (void)endSessionAtSourceTime:(CMTime)end { self.end = end; }
+- (void)finishWritingWithCompletionHandler:(void (^)(void))done {
+    self.status = AVAssetWriterStatusCompleted;
+    done();
 }
 @end
 
@@ -68,7 +84,9 @@ static void checkPan(void) {
         assert(moved.capturesAudio && moved.excludesCurrentProcessAudio);
         assert(moved.sampleRate == 48000 && moved.channelCount == 2);
     }
-    stream.stall = YES;
+    SCRecorder handle = { (__bridge void *)rec };
+    stream.releaseDuringPan = &handle;
+    rec.startTime = NSProcessInfo.processInfo.systemUptime - 2.0;
     SCCaptureRegion topLeft = {0, 0, 360, 640};
     assert([rec panTo:topLeft displayID:9 bounds:rec.displaySize] != 0);
     assert(rec.panTimedOut && stream.lateReply);
@@ -76,6 +94,21 @@ static void checkPan(void) {
     assert([rec panTo:topLeft displayID:9 bounds:rec.displaySize] != 0);
     assert(stream.updates == 3 && rec.streamConfig == moved);
     puts("Passed pan bounds, settings, rejection, retry, duplicate and late completion checks.");
+
+    // The one-second pan timeout must not extend either the writer or reported duration.
+    PanWriter *writer = [PanWriter new];
+    writer.status = AVAssetWriterStatusWriting;
+    rec.assetWriter = (id)writer;
+    rec.sampleQueue = dispatch_queue_create("test.samples", DISPATCH_QUEUE_SERIAL);
+    CMSampleTimingInfo timing = { CMTimeMake(1, rec.fps), kCMTimeZero, kCMTimeInvalid };
+    CMSampleBufferRef frame = NULL;
+    assert(CMSampleBufferCreateReady(NULL, NULL, NULL, 1, 1, &timing, 0, NULL, &frame) == noErr);
+    rec.lastVideoFrame = frame;
+    assert(fabs(sc_recorder_duration(&handle) - 2.0) < 0.15);
+    assert(sc_recorder_stop(&handle) == 0);
+    assert(fabs(CMTimeGetSeconds(writer.end) - 2.0) < 0.15);
+    assert(fabs(sc_recorder_duration(&handle) - 2.0) < 0.15);
+    puts("Passed release during a stalled pan and MP4 end-time checks.");
 }
 
 int main(void) {

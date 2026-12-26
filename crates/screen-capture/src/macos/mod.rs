@@ -97,6 +97,10 @@ impl NativeRecorder {
             .pan_to(display_id, region)
     }
 
+    pub fn stop_marker(&self) -> Option<bridge::StopMarker> {
+        self.recorder.as_ref().map(ScreenCaptureRecorder::stop_marker)
+    }
+
     pub fn stop(&mut self) -> Result<(PathBuf, f64), String> {
         if let Some(recorder) = &mut self.recorder {
             // Stop the recorder first
