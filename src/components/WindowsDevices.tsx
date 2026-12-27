@@ -101,7 +101,9 @@ export default function WindowsDevices({ onClose }: { onClose: () => void }) {
                 <button className="primary-action" disabled={busy} onClick={() => act('unlinkDevice', { id: peer.id })}>{text.unlink}</button>
               </footer>
             </> : <>
-              <p>{peer.connected ? text.connected : text.offline}</p>
+              <p role="status" aria-label={peer.name} aria-atomic="true">
+                {peer.connected ? text.connected : text.offline}
+              </p>
               <footer>
                 <label className="check-row">
                   <input type="checkbox" aria-label={text.remoteLabel(peer.name)}
