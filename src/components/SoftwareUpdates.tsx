@@ -25,10 +25,10 @@ export function SoftwareUpdates({ locked }: { locked: boolean }) {
     const timeout = window.setTimeout(() => controller.abort(), 15000);
     setBrowserError(false);
     setStatus('checking');
-    setUpdate(null);
     try {
       const version = await getVersion();
       setInstalled(version);
+      // A failed refresh must leave the last verified release and its links intact.
       setUpdate(await checkReleases(version, installer.suffix, controller.signal));
       setStatus('checked');
     } catch {
@@ -67,21 +67,26 @@ export function SoftwareUpdates({ locked }: { locked: boolean }) {
         <Download size={17} aria-hidden="true" />
         {update && <span className="update-badge" />}
       </button>
+      <span className="update-announcement" role="status" aria-live="polite" aria-atomic="true">
+        {update && label}
+      </span>
       {open && <Sheet title="Software updates" onClose={() => setOpen(false)}>
         <div className="update-summary" role="status">
           <img src="/favicon.png" width="48" height="48" alt="" />
           <div>
             <strong>{!installer ? 'Check releases on GitHub' :
+              update ? `Version ${update.version} is available` :
               status === 'checking' ? 'Checking GitHub…' :
-              status === 'failed' ? 'Couldn’t check for updates' :
-              update ? `Version ${update.version} is available` : 'No newer version found'}</strong>
+              status === 'failed' ? 'Couldn’t check for updates' : 'No newer version found'}</strong>
             <p>Pulse Desktop {installed}{installer && ` · ${installer.name}`}</p>
           </div>
         </div>
         {update && <p>{installer?.suffix.endsWith('.dmg')
           ? 'Open the disk image from GitHub. Quit Pulse and drag Pulse Desktop into Applications.'
           : 'Download from GitHub in your browser. When you’re ready, quit Pulse and run the installer.'}</p>}
-        {status === 'failed' && <p>Try again later or view releases on GitHub.</p>}
+        {status === 'failed' && <p role="status">{update
+          ? 'Couldn’t refresh. Showing the last update Pulse found.'
+          : 'Try again later or view releases on GitHub.'}</p>}
         {installer && <div className="update-preference">
           <label className="check-row">
             <input type="checkbox" checked={automatic} aria-describedby="update-privacy"

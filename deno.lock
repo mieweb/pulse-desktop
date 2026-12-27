@@ -7,9 +7,11 @@
     "npm:@tauri-apps/plugin-opener@2": "2.5.0",
     "npm:@types/react-dom@^19.1.6": "19.2.1_@types+react@19.2.2",
     "npm:@types/react@^19.1.8": "19.2.2",
+    "npm:@types/semver@^7.8.0": "7.8.0",
     "npm:@vitejs/plugin-react@^4.6.0": "4.7.0_vite@7.1.7__picomatch@4.0.3_@babel+core@7.28.4",
     "npm:react-dom@^19.1.0": "19.2.0_react@19.2.0",
     "npm:react@^19.1.0": "19.2.0",
+    "npm:semver@^7.8.6": "7.8.6",
     "npm:typescript@~5.8.3": "5.8.3",
     "npm:vite@^7.0.4": "7.1.7_picomatch@4.0.3"
   },
@@ -42,7 +44,7 @@
         "debug",
         "gensync",
         "json5",
-        "semver"
+        "semver@6.3.1"
       ]
     },
     "@babel/generator@7.28.3": {
@@ -62,7 +64,7 @@
         "@babel/helper-validator-option",
         "browserslist",
         "lru-cache",
-        "semver"
+        "semver@6.3.1"
       ]
     },
     "@babel/helper-globals@7.28.0": {
@@ -552,6 +554,9 @@
         "csstype"
       ]
     },
+    "@types/semver@7.8.0": {
+      "integrity": "sha512-1mAINjtQCXXeLkJ9ehXkwOcBpqtLxiVtKhpUf83DdRNdQKV0iXZpaHYqRr7nj+wvxuJzoAmAwXI+sCNMv1CzLQ=="
+    },
     "@vitejs/plugin-react@4.7.0_vite@7.1.7__picomatch@4.0.3_@babel+core@7.28.4": {
       "integrity": "sha512-gUu9hwfWvvEDBBmgtAowQCojwZmJ5mcLn3aufeCsitijs3+f2NsrPtlAWIR6OPiqljl96GVCUbLe0HyqIpVaoA==",
       "dependencies": [
@@ -741,6 +746,10 @@
     },
     "semver@6.3.1": {
       "integrity": "sha512-BR7VvDCVHO+q2xBEWskxS6DJE1qRnb7DxzUrogb71CWoSficBxYsiAGd+Kl0mmq/MprG9yArRkyrQxTO6XjMzA==",
+      "bin": true
+    },
+    "semver@7.8.6": {
+      "integrity": "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==",
       "bin": true
     },
     "source-map-js@1.2.1": {
