@@ -94,7 +94,8 @@ export function Shutter({ capture, status, disabled, onPair, onError }: ShutterP
     const recording = phase === 'recording';
     const needsFrame = phase === 'paired' && aspect !== '9:16';
     const label = recording ? 'Stop take' : needsFrame ? 'Choose 9:16 frame' : phase === 'paired'
-      ? 'iPhone connected' : phase === 'approval' ? 'Review request' : 'Show QR code';
+      ? capture.remote?.linked ? 'Device connected' : 'iPhone connected'
+      : phase === 'approval' ? 'Review request' : 'Show QR code';
     return (
       <div className="shutter-wrap">
         <button className={recording ? 'shutter active' : 'remote-shutter'} aria-label={label}

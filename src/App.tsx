@@ -57,7 +57,9 @@ function Workspace() {
   const locked = recording.status === 'recording' || recording.status === 'saving' || capture.phase === 'recording';
   const error = recording.error?.message || library.error || capture.error;
   const needsScreenAccess = isMac && recording.error?.code === 'screen-capture-permission';
-  const pairLabel = capture.phase === 'approval' ? 'Review iPhone' :
+  const pairLabel = capture.remote?.linked
+    ? capture.remote.previewing ? 'Live on linked device' : 'My Devices remote'
+    : capture.phase === 'approval' ? 'Review iPhone' :
     capture.phase === 'inviting' ? 'Pairing…' :
     capture.phase === 'paused' ? 'Remote paused' :
     capture.phase === 'offline' ? 'Remote offline' :
@@ -97,6 +99,14 @@ function Workspace() {
     }
   };
   const libraryLocked = locked || library.loading || sharedPulses === 'opening';
+  const openDevices = async () => {
+    try {
+      await invoke('open_my_devices');
+      setSheet(null);
+    } catch (err) {
+      recording.setError(String(err));
+    }
+  };
   const showFolder = async () => {
     try {
       const folder = await invoke<string>('get_output_folder');
@@ -114,6 +124,7 @@ function Workspace() {
           localStorage.setItem('pulse.appearance', dark ? 'light' : 'dark');
         }}
         locked={libraryLocked} onNewProject={onNewProject}
+        onOpenDevices={sharedPulses !== 'unavailable' ? openDevices : undefined}
         onOpenShared={sharedPulses !== 'unavailable' ? () => openShared() : undefined}
         onSelect={name => { if (name !== currentProject) void library.select(name); }}
         onRefresh={library.refresh} />
@@ -123,7 +134,7 @@ function Workspace() {
           <button className="circle" title="Open project folder" aria-label="Open project folder" onClick={showFolder}>
             <FolderOpen size={17} />
           </button>
-          {isMac && <button className="pair-button" onClick={onPair}
+          {isMac && <button className="pair-button" onClick={onPair} aria-label={pairLabel}
             disabled={!capture.remoteActive && (locked || (!currentProject && (!capture.phase || capture.phase === 'closed')))}>
             <Smartphone size={16} /><span role="status">{pairLabel}</span>
           </button>}
@@ -144,7 +155,8 @@ function Workspace() {
       </section>
       {sheet === 'new' && <ProjectNameModal onCancel={() => setSheet(null)}
         onSubmit={name => library.select(name, true)} />}
-      {sheet === 'pair' && <PhoneRemote capture={capture} onClose={() => setSheet(null)} />}
+      {sheet === 'pair' && <PhoneRemote capture={capture} onClose={() => setSheet(null)}
+        onOpenDevices={sharedPulses !== 'unavailable' ? openDevices : undefined} />}
       {import.meta.env.DEV && <DebugControls dragDropEnabled={debugDragDrop} ariaFocusEnabled={debugAriaFocus}
         onDragDropChange={setDebugDragDrop} onAriaFocusChange={setDebugAriaFocus} />}
     </main>

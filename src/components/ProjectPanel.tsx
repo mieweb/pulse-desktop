@@ -1,4 +1,4 @@
-import { ArrowUpRight, Moon, Plus, RefreshCw, Sun, UsersRound } from 'lucide-react';
+import { ArrowUpRight, MonitorSmartphone, Moon, Plus, RefreshCw, Sun, UsersRound } from 'lucide-react';
 import type { Project } from '../types';
 import { formatDuration } from '../formatDuration';
 import { ClipThumbnail } from './ClipThumbnail';
@@ -13,6 +13,7 @@ interface ProjectPanelProps {
   onToggleTheme: () => void;
   onNewProject: () => void;
   onOpenShared?: () => void;
+  onOpenDevices?: () => void;
   onSelect: (name: string) => void;
   onRefresh: () => void;
 }
@@ -20,7 +21,7 @@ interface ProjectPanelProps {
 const projectDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
 
 export function ProjectPanel({ projects, currentProject, loading, locked, dark,
-  onToggleTheme, onNewProject, onOpenShared, onSelect, onRefresh }: ProjectPanelProps) {
+  onToggleTheme, onNewProject, onOpenShared, onOpenDevices, onSelect, onRefresh }: ProjectPanelProps) {
   const themeLabel = dark ? 'Switch to light mode' : 'Switch to dark mode';
   return (
     <aside className="library">
@@ -30,6 +31,13 @@ export function ProjectPanel({ projects, currentProject, loading, locked, dark,
           {dark ? <Sun size={17} /> : <Moon size={17} />}
         </button>
       </header>
+      {onOpenDevices && (
+        <button type="button" className="shared-pulses" onClick={onOpenDevices}
+          title="Link a phone or tablet and manage remote recording">
+          <MonitorSmartphone size={18} aria-hidden="true" />My Devices
+          <ArrowUpRight size={15} aria-hidden="true" />
+        </button>
+      )}
       {onOpenShared && (
         <button type="button" className="shared-pulses" onClick={onOpenShared} disabled={locked}
           title="Open the Shared Pulses window to join or edit a project">

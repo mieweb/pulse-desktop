@@ -1,6 +1,7 @@
-//! The Mac keeps one approved phone. Only its token hash is stored. The TLS identity
-//! is part of the same local Keychain item so an unpaired listener cannot inherit it.
+//! Keep the original QR pairing and each personal device link in separate Keychain
+//! items. The TLS identity, token hash and pending clip always belong to one peer.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, os::unix::fs::MetadataExt, path::PathBuf, sync::Mutex};
 use uuid::Uuid;
 
@@ -88,16 +89,40 @@ static CHANGE: Mutex<()> = Mutex::new(());
 
 #[derive(Default, Clone)]
 pub(super) struct Store {
+    pub link: Option<String>,
     #[cfg(test)]
     item: std::sync::Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl Store {
+    pub fn linked(link: &str) -> Result<Self, String> {
+        if link.len() != 32
+            || !link
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            return Err("Invalid personal device link.".into());
+        }
+        Ok(Self {
+            link: Some(link.to_owned()),
+            ..Self::default()
+        })
+    }
+
+    // Retain the original account name byte for byte, including on upgrades.
+    // Keep the private channel identifier out of Keychain's visible labels.
+    fn account(&self) -> String {
+        match &self.link {
+            None => "Paired iPhone".into(),
+            Some(id) => format!("My Devices {:x}", Sha256::digest(id.as_bytes())),
+        }
+    }
+
     pub fn load(&self) -> Result<Option<Record>, String> {
         let Some(bytes) = self.read()? else {
             return Ok(None);
         };
-        let bad = "Saved iPhone pairing is damaged. Forget it and pair again.";
+        let bad = "Saved remote access is damaged. Forget the device and pair again.";
         let record: Record = serde_json::from_slice(&bytes).map_err(|_| bad)?;
         if record.verifier.is_none() || record.saved.port == 0 || !record.saved.address.is_private()
         {
@@ -111,7 +136,7 @@ impl Store {
             .lock()
             .map_err(|_| "Pairing storage is unavailable")?;
         if self.load()?.map(|r| r.generation) != expected || record.verifier.is_none() {
-            return Err("The iPhone pairing changed. Reopen the remote.".into());
+            return Err("Remote access changed. Reopen the remote.".into());
         }
         self.write(Some(
             serde_json::to_vec(record).map_err(|_| "Could not save the pairing")?,
@@ -133,7 +158,7 @@ impl Store {
             .lock()
             .map_err(|_| "Pairing storage is unavailable")?;
         if expected.is_some() && self.load()?.map(|r| r.generation) != expected {
-            return Err("The iPhone pairing changed. Reopen the remote.".into());
+            return Err("Remote access changed. Reopen the remote.".into());
         }
         self.write(None)
     }
@@ -142,28 +167,44 @@ impl Store {
 #[cfg(not(test))]
 impl Store {
     const SERVICE: &'static str = "com.horner.pulse-desktop.remote.v1";
-    const ACCOUNT: &'static str = "Paired iPhone";
     const NOT_FOUND: i32 = -25300; // errSecItemNotFound
 
     fn read(&self) -> Result<Option<Vec<u8>>, String> {
-        match security_framework::passwords::get_generic_password(Self::SERVICE, Self::ACCOUNT) {
+        match security_framework::passwords::get_generic_password(Self::SERVICE, &self.account()) {
             Ok(data) => Ok(Some(data)),
             Err(e) if e.code() == Self::NOT_FOUND => Ok(None),
-            Err(e) => Err(format!("Cannot read the iPhone pairing in Keychain: {e}")),
+            Err(e) => Err(format!("Cannot read remote access in Keychain: {e}")),
         }
     }
 
     fn write(&self, bytes: Option<Vec<u8>>) -> Result<(), String> {
         use security_framework::passwords::{delete_generic_password, set_generic_password};
         match bytes {
-            Some(data) => set_generic_password(Self::SERVICE, Self::ACCOUNT, &data),
-            None => match delete_generic_password(Self::SERVICE, Self::ACCOUNT) {
+            Some(data) => set_generic_password(Self::SERVICE, &self.account(), &data),
+            None => match delete_generic_password(Self::SERVICE, &self.account()) {
                 Err(e) if e.code() == Self::NOT_FOUND => Ok(()),
                 result => result,
             },
         }
-        .map_err(|e| format!("Cannot update the iPhone pairing in Keychain: {e}"))
+        .map_err(|e| format!("Cannot update remote access in Keychain: {e}"))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn personal_accounts_are_separate_from_qr_and_each_other() {
+    let a = "a".repeat(32);
+    let b = "b".repeat(32);
+    let qr = Store::default().account();
+    assert_eq!(qr, "Paired iPhone");
+    let name = Store::linked(&a).unwrap().account();
+    assert_ne!(name, qr);
+    assert_ne!(name, Store::linked(&b).unwrap().account());
+    assert_eq!(name, Store::linked(&a).unwrap().account());
+    assert!(!name.contains(&a));
+    assert!(Store::linked("").is_err());
+    assert!(Store::linked("Paired iPhone").is_err());
+    assert!(Store::linked(&"X".repeat(32)).is_err());
 }
 
 #[cfg(test)]

@@ -9,9 +9,10 @@ type Network = { name: string; address: string };
 interface PhoneRemoteProps {
   capture: Capture;
   onClose: () => void;
+  onOpenDevices?: () => void;
 }
 
-export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
+export function PhoneRemote({ capture, onClose, onOpenDevices }: PhoneRemoteProps) {
   const { phase, remote, frame, aspect, refresh } = capture;
   const [networks, setNetworks] = useState<Network[]>([]);
   const [address, setAddress] = useState('');
@@ -58,7 +59,8 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
     }
   }
 
-  if (confirmForget && remembered && !recording) {
+  const linked = remote?.linked;
+  if (confirmForget && remembered && !recording && !linked) {
     return (
       <Sheet title="Forget iPhone?" onClose={() => setConfirmForget(false)}>
         <p>This phone will need to scan a new code. Any unfinished transfers will stop. Saved recordings stay on the Mac.</p>
@@ -71,10 +73,16 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
     );
   }
   return (
-    <Sheet title={remembered ? 'iPhone remote' : 'Pair iPhone'} onClose={onClose}>
+    <Sheet title={linked ? 'My Devices remote' : remembered ? 'iPhone remote' : 'Pair iPhone'} onClose={onClose}>
+      {onOpenDevices && (newPair || linked) && <>
+        <p>{linked
+          ? 'A linked device can preview and record this frame. Turn off Remote recording in My Devices to stop sharing with it.'
+          : 'Already linked in My Devices? Choose + → Mac display in your project. No QR code is needed.'}</p>
+        <button className="phone-frame" onClick={onOpenDevices}><Smartphone size={16} />My Devices</button>
+      </>}
       {newPair && <p>Use the same local network on both devices. Your approved iPhone can reconnect to preview and record the selected frame while Pulse Desktop is open.</p>}
       {phase === 'paused' && <p role="status">Your iPhone is remembered. Resume to allow it to reconnect on this network.</p>}
-      {phase === 'waiting' && <p role="status">In a Pulse project on your iPhone, tap + and choose Mac display to preview and record this frame.</p>}
+      {phase === 'waiting' && <p role="status">In a Pulse project on your device, tap + and choose Mac display to preview and record this frame.</p>}
       {chooseNetwork && (
         <label>Local network
           <select value={address} disabled={busy || !networks.length} onChange={e => setAddress(e.target.value)}>
@@ -89,11 +97,11 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
           alt="Scan to pair Pulse Cam with this Mac" />}
       </>}
       {phase === 'approval' && <p role="status">Remember the iPhone at {remote?.peer}? Approve only if you just scanned this code. This phone can preview and record the selected frame until you pause or forget it.</p>}
-      {phase === 'paired' && <p role="status">{remote?.previewing
+      {phase === 'paired' && !linked && <p role="status">{remote?.previewing
         ? 'Your iPhone is previewing the selected frame. Choose Pause remote to stop sharing.'
         : 'Your iPhone is connected. Hold the shutter in Pulse Cam to record.'}</p>}
       {recording && <p role="status">{remote?.previewing
-        ? 'Recording the selected frame and sharing its preview with your iPhone.'
+        ? 'Recording the selected frame and sharing its preview with your device.'
         : 'Recording the selected frame.'}</p>}
       {!recording && !inviting && (
         <button className="phone-frame" disabled={busy} onClick={() => act('open_region_selector', {
@@ -103,7 +111,7 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
           {portrait && frame ? 'Move or resize frame · ' + frame[2] + ' × ' + frame[3] : 'Choose 9:16 frame'}
         </button>
       )}
-      {remembered && !recording && (
+      {remembered && !recording && !linked && (
         <button className="phone-frame" disabled={busy} onClick={() => setConfirmForget(true)}>
           <Unplug size={16} />Forget iPhone
         </button>
@@ -111,7 +119,7 @@ export function PhoneRemote({ capture, onClose }: PhoneRemoteProps) {
       {(error || remote?.message) && <p role="alert">{error || remote?.message}</p>}
       <footer>
         {inviting && <button disabled={busy} onClick={() => act('remote_close')}>Cancel pairing</button>}
-        {remembered && !recording && phase !== 'paused' && (
+        {remembered && !recording && !linked && phase !== 'paused' && (
           <button disabled={busy} onClick={() => act('remote_pause')}>Pause remote</button>
         )}
         {chooseNetwork && (

@@ -2,6 +2,21 @@ use super::server::*;
 use screen_capture::AudioSource;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
+#[test]
+fn personal_link_prefers_its_own_lan_over_an_idle_qr_network() {
+    let net = |name: &str, address: &str| Network {
+        name: name.into(),
+        address: address.parse().unwrap(),
+        mask: "255.255.255.0".parse().unwrap(),
+    };
+    let choices = [net("en0", "10.0.0.1"), net("en7", "192.168.1.12")];
+    let pick = |interface| super::linked_network(&choices, interface, Some(&choices[0]));
+    assert_eq!(pick(Some("en7")), Some(&choices[1]));
+    assert_eq!(pick(Some("awdl0")), Some(&choices[0]));
+    assert_eq!(pick(None), Some(&choices[0]));
+    assert_eq!(super::linked_network(&[], Some("en7"), None), None);
+}
+
 struct Fixture(PathBuf, AudioSource);
 impl Take for Fixture {
     fn audio_source(&self) -> AudioSource {
@@ -13,16 +28,7 @@ impl Take for Fixture {
     }
 }
 
-/// Exercise the actual TLS listener, approval, take lifecycle and streaming using synthetic media.
-/// PULSE_REMOTE_TEST_DIR must be a private, fresh directory containing fixture.mp4.
-/// Supply preview.jpg for preview requests, or omit it to test the unavailable state.
-/// An optional audio-source file controls reported settings (microphone, system or off).
-/// The synthetic MP4 is always returned unchanged.
-/// Pair from invitation.txt, create approve for Mac approval, and create restart
-/// to test a port change without a new QR. Forget the Mac or create done to stop.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a private test directory, a generated MP4 and a LAN client"]
-async fn synthetic_phone_session() {
+fn synthetic_fixture() -> (PathBuf, Network, Capture) {
     let dir =
         PathBuf::from(std::env::var_os("PULSE_REMOTE_TEST_DIR").expect("PULSE_REMOTE_TEST_DIR"));
     use std::os::unix::fs::PermissionsExt;
@@ -63,6 +69,20 @@ async fn synthetic_phone_session() {
         audio_source,
         preview: Arc::new(move || std::fs::read(&preview).map_err(|_| "No preview fixture".into())),
     };
+    (dir, net, capture)
+}
+
+/// Exercise the actual TLS listener, approval, take lifecycle and streaming using synthetic media.
+/// PULSE_REMOTE_TEST_DIR must be a private, fresh directory containing fixture.mp4.
+/// Supply preview.jpg for preview requests, or omit it to test the unavailable state.
+/// An optional audio-source file controls reported settings (microphone, system or off).
+/// The synthetic MP4 is always returned unchanged.
+/// Pair from invitation.txt, create approve for Mac approval, and create restart
+/// to test a port change without a new QR. Forget the Mac or create done to stop.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a private test directory, a generated MP4 and a LAN client"]
+async fn synthetic_phone_session() {
+    let (dir, net, capture) = synthetic_fixture();
     let mut session = listen(net.clone(), capture.clone()).await.unwrap();
     let mut advertisement = None;
     std::fs::write(dir.join("invitation.txt"), &session.uri).unwrap();
@@ -225,4 +245,75 @@ fn reconnect_sticks_to_the_approved_interface() {
         super::previous_network(&saved, vec![moved, original.clone()]).unwrap(),
         original
     );
+}
+
+/// Use the same private fixture as synthetic_phone_session. After "ready", atomically
+/// publish one request.json at a time with op=open/close/forget and a 32-hex link,
+/// or op=offline/stop. Read and remove grant.json before the next command. Open
+/// returns the real TLS grant. Create "done" to close all listeners. The fixture
+/// never touches the production Keychain, screen, microphone or user's projects.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires private synthetic media and a My Devices test client"]
+async fn synthetic_linked_session() {
+    use super::{trust::Store, Remote};
+    use serde_json::{json, Value};
+    use std::{collections::HashMap, fs, io::Write, os::unix::fs::OpenOptionsExt};
+    let (dir, network, capture) = synthetic_fixture();
+    let mut stores = HashMap::<String, Store>::new();
+    let mut remote = Remote::default();
+    let request = dir.join("request.json");
+    let reply = dir.join("grant.json");
+    let temp = dir.join("grant.tmp");
+    assert!(!reply.exists() && !temp.exists());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    fs::write(dir.join("ready"), b"").unwrap();
+    while !dir.join("done").exists() && tokio::time::Instant::now() < deadline {
+        if !request.exists() || reply.exists() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            continue;
+        }
+        let message: Value = serde_json::from_slice(&fs::read(&request).unwrap()).unwrap();
+        fs::remove_file(&request).unwrap();
+        let op = message["op"].as_str().unwrap();
+        let link = message["link"].as_str().unwrap_or("");
+        let result: Result<Value, String> = match op {
+            "open" => {
+                let store = stores
+                    .entry(link.to_owned())
+                    .or_insert_with(|| Store::linked(link).unwrap());
+                remote
+                    .grant(network.clone(), capture.clone(), store.clone())
+                    .await
+                    .map(|grant| json!(grant))
+            }
+            "stop" => match remote.session() {
+                Ok(session) => session.stop_on_mac().await.map(|_| json!({"ok": true})),
+                Err(error) => Err(error),
+            },
+            "close" | "forget" | "offline" => {
+                remote.close_linked((op != "offline").then_some(link)).await;
+                if op == "forget" {
+                    stores.remove(link);
+                }
+                Ok(json!({"ok": true}))
+            }
+            _ => Err("Unknown fixture operation".to_owned()),
+        };
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .unwrap();
+        let response = result.unwrap_or_else(|error| json!({"error": error}));
+        output
+            .write_all(&serde_json::to_vec(&response).unwrap())
+            .unwrap();
+        drop(output);
+        fs::rename(&temp, &reply).unwrap();
+    }
+    remote.stop().await;
+    if reply.exists() {
+        fs::remove_file(reply).unwrap();
+    }
 }

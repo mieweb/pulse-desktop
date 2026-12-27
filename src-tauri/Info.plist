@@ -8,8 +8,9 @@
     <array>
         <string>_pulsecam-ptt._tcp</string>
         <string>_pulse-edit._tcp</string>
+        <string>_pulse-offer._tcp</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Use the local network for phone-controlled recording and to edit or host shared Pulses you join.</string>
+    <string>Find and link your devices for remote recording, and edit or host shared Pulses on your local network.</string>
 </dict>
 </plist>

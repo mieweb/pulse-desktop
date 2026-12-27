@@ -6,8 +6,8 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const pulse = resolve(process.argv[2] || join(root, '../pulse'));
 const builder = join(pulse, 'scripts/nearby-mac/build.mjs');
-if (process.platform !== 'darwin' || !existsSync(join(dirname(builder), 'DesktopWindow.swift'))) {
-  throw new Error('On a Mac, pass the path to a Pulse checkout with Shared Pulses support.');
+if (process.platform !== 'darwin' || !existsSync(join(dirname(builder), 'Devices.swift'))) {
+  throw new Error('On a Mac, pass the path to a Pulse checkout with My Devices support.');
 }
 if (Number(process.versions.node.split('.')[0]) !== 24) throw new Error('Use Node 24.');
 const config = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));

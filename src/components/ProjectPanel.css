@@ -18,6 +18,7 @@
   font-weight: 600;
 }
 .shared-pulses svg:first-child { color: var(--accent); }
+.shared-pulses + .shared-pulses { margin-top: -7px; }
 .shared-pulses svg:last-child { margin-inline-start: auto; color: var(--secondary); }
 .library-tools { color: var(--secondary); padding: 0 17px 5px 22px; }
 .library-tools h2 { font-size: 13px; font-weight: 600; }

@@ -52,6 +52,8 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             shared::open_shared_pulses,
             #[cfg(target_os = "macos")]
+            shared::open_my_devices,
+            #[cfg(target_os = "macos")]
             shared::share_recorded_clip,
             commands::set_output_folder,
             commands::set_mic_enabled,
@@ -92,6 +94,8 @@ pub fn run() {
         ])
         .setup(|app| {
             commands::setup_global_shortcut(&app.handle())?;
+            #[cfg(target_os = "macos")]
+            shared::start(app.handle().clone());
             
             // Initialize output folder and create default project
             let app_handle = app.handle().clone();

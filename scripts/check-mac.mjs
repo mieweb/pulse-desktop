@@ -17,12 +17,13 @@ const info = JSON.parse(
 );
 assert.equal(info.CFBundleIdentifier, 'com.horner.pulse-desktop');
 assert.ok(info.NSBonjourServices.includes('_pulse-edit._tcp'));
+assert.ok(info.NSBonjourServices.includes('_pulse-offer._tcp'));
 assert.ok(info.NSBonjourServices.includes('_pulsecam-ptt._tcp'));
 assert.ok(info.NSMicrophoneUsageDescription);
 assert.deepEqual(readdirSync(join(app, 'Contents/MacOS')), [info.CFBundleExecutable]);
 const library = join(app, 'Contents/Frameworks/PulseShared.dylib');
 const symbols = execFileSync('nm', ['-gU', library], { encoding: 'utf8' });
-for (const symbol of ['pulse_shared_open_v1', 'pulse_shared_stop_v1'])
+for (const symbol of ['pulse_shared_open_v1', 'pulse_shared_stop_v1', 'pulse_shared_start_v1', 'pulse_shared_devices_v1', 'pulse_shared_reply_v1'])
   assert.ok(symbols.includes('_' + symbol));
 for (const part of [
   app,

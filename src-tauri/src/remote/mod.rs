@@ -1,4 +1,5 @@
-//! Local-only, explicitly paired shutter for the Mac's selected portrait region.
+//! Local shutter for the Mac's selected portrait region. A confirmed personal
+//! link or a separately approved QR pairing can hold the controller lease.
 mod bonjour;
 mod server;
 mod trust;
@@ -27,7 +28,8 @@ impl Listener {
 
     async fn status(&mut self) -> Status {
         let mut status = self.session.status().await;
-        if matches!(status.phase, "waiting" | "paired" | "recording")
+        if !status.linked
+            && matches!(status.phase, "waiting" | "paired" | "recording")
             && self.advertisement.is_none()
         {
             let s = &self.session;
@@ -55,6 +57,50 @@ enum Remote {
 static REMOTE: Mutex<Remote> = Mutex::const_new(Remote::Check);
 
 impl Remote {
+    fn link(&self) -> Option<&str> {
+        match self {
+            Self::Live(listener) => listener.session.link.as_deref(),
+            _ => None,
+        }
+    }
+
+    async fn close_linked(&mut self, target: Option<&str>) {
+        if self
+            .link()
+            .is_some_and(|id| target.is_none_or(|requested| requested == id))
+        {
+            self.stop().await;
+        }
+    }
+
+    async fn grant(
+        &mut self,
+        network: Network,
+        capture: Capture,
+        store: trust::Store,
+    ) -> Result<RemoteGrant, String> {
+        let link = store
+            .link
+            .as_deref()
+            .ok_or("A personal device link is required.")?;
+        if let Ok(session) = self.session() {
+            session.yield_to(link).await?;
+        }
+        // Never overwrite the saved QR pairing or resume a personal link based on
+        // saved credentials alone. The next status poll restores an idle QR listener
+        // if this request fails or the linked listener is released.
+        *self = Remote::Check;
+        let (session, token) = server::linked(network, capture, store).await?;
+        let grant = RemoteGrant {
+            host: session.network.address,
+            port: session.port,
+            pin: session.pin.clone(),
+            token,
+        };
+        *self = Remote::Live(Listener::new(session));
+        Ok(grant)
+    }
+
     fn session(&self) -> Result<Arc<Session>, String> {
         match self {
             Self::Live(l) if !l.session.closed() => Ok(l.session.clone()),
@@ -87,6 +133,7 @@ pub async fn recording() -> bool {
 fn dormant(phase: &'static str, message: Option<String>) -> Status {
     Status {
         phase,
+        linked: false,
         qr: None,
         peer: None,
         previewing: false,
@@ -122,6 +169,64 @@ async fn restore(app: AppHandle) -> Result<Remote, String> {
     Ok(Remote::Live(Listener::new(
         server::resume(network, capture(app)).await?,
     )))
+}
+
+// Only pass this reply back through the authenticated device channel. Neither
+// the webview nor Bonjour needs the personal device's recording credentials.
+#[derive(serde::Serialize)]
+pub struct RemoteGrant {
+    host: Ipv4Addr,
+    port: u16,
+    pin: String,
+    token: String,
+}
+
+fn linked_network<'a>(
+    networks: &'a [Network],
+    interface: Option<&str>,
+    current: Option<&Network>,
+) -> Option<&'a Network> {
+    // The local Nearby path is a hint, never permission to bind a new interface.
+    networks
+        .iter()
+        .find(|n| Some(n.name.as_str()) == interface)
+        .or_else(|| networks.iter().find(|n| Some(*n) == current))
+        .or_else(|| networks.first())
+}
+
+pub async fn open_linked(
+    app: AppHandle,
+    link: String,
+    interface: Option<&str>,
+) -> Result<RemoteGrant, String> {
+    let store = trust::Store::linked(&link)?;
+    let mut remote = REMOTE.lock().await;
+    if crate::commands::local_recording() {
+        return Err("Finish the desktop recording first.".into());
+    }
+    let networks = server::networks()?;
+    let current = remote.session().ok();
+    let network = linked_network(&networks, interface, current.as_ref().map(|s| &s.network))
+        .cloned()
+        .ok_or("Connect the Mac to a local Wi-Fi or Ethernet network.")?;
+    remote.grant(network, capture(app), store).await
+}
+
+pub async fn close_linked(link: Option<String>, forget: bool) {
+    let mut remote = REMOTE.lock().await;
+    remote.close_linked(link.as_deref()).await;
+    // Losing the service or a network connection must preserve any pending
+    // transfer. Only a specific unlink removes that peer's Keychain item.
+    let (true, Some(id)) = (forget, link) else {
+        return;
+    };
+    let Ok(store) = trust::Store::linked(&id) else {
+        return;
+    };
+    let removed = tokio::task::spawn_blocking(move || store.delete(None)).await;
+    if !matches!(removed, Ok(Ok(()))) {
+        log::warn!("Could not remove the unlinked device's recording record from Keychain.");
+    }
 }
 
 struct MacTake {
@@ -319,6 +424,10 @@ pub async fn remote_close() {
 #[tauri::command]
 pub async fn remote_pause() -> Result<(), String> {
     let mut remote = REMOTE.lock().await;
+    if remote.link().is_some() {
+        remote.stop().await;
+        return Ok(());
+    }
     remote.stop().await;
     *remote = Remote::Paused;
     keychain(trust::pause)
@@ -330,6 +439,9 @@ pub async fn remote_pause() -> Result<(), String> {
 #[tauri::command]
 pub async fn remote_forget() -> Result<(), String> {
     let mut remote = REMOTE.lock().await;
+    if remote.link().is_some() {
+        return Err("Manage this device from My Devices.".into());
+    }
     remote.stop().await;
     *remote = Remote::Paused;
     keychain(trust::forget).await?;

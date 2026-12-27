@@ -2,8 +2,40 @@
 
 Pulse Desktop captures a Mac display or a selected region as H.264 MP4. Choose a project and hold
 the red shutter or `Cmd+Shift+R`. Release to save the clip in `~/Movies/PushToHold/<project>`.
-The iPhone remote proof of concept works with the companion build of [Pulse Cam](https://github.com/mieweb/pulse).
+A linked phone or tablet can preview and record the selected area from [Pulse](https://github.com/mieweb/pulse).
 The Windows capture backend is still a stub.
+
+## My Devices on Mac
+
+Use the [unified build](#build-and-run-on-mac) on macOS 14 or later and a matching native
+Pulse app on the same private IPv4 subnet. Quit the old Pulse Nearby app first.
+
+1. Choose **My Devices → Show this Mac** in the recorder sidebar. On the phone or tablet,
+   choose **+ → Browse devices → Link device → Find device**. Select your Mac, compare
+   the six digits and choose **Codes match** on both. If your devices have already introduced
+   the Mac to each other, skip this step.
+2. In Pulse Desktop, choose **Full screen → Portrait** to draw a 9:16 frame and allow
+   Screen Recording. In a phone project,
+   choose **+ → Mac display**. You can also select the Mac under **Browse devices** or open
+   **New project → Desktop remote**. Choose a Mac if several options are available.
+3. Check the preview, then hold and release the shutter or tap **Start recording** and
+   **Stop recording**. The Mac keeps the original. The clip goes at the insertion point.
+
+Link only devices you own. Every linked phone or tablet can use the selected frame and audio.
+Opening the remote requests a preview. Recording requires a shutter press. Only one device
+controls the recorder at a time. Click **Live on linked device → My Devices** or use the
+sidebar to turn off **Remote recording** for that device. **Unlink** ends its personal access.
+If you paired the same phone separately by QR, use **Forget iPhone** to revoke that pairing too.
+
+Confirmed devices reconnect when Pulse Desktop opens. The service stores personal links in
+`~/Library/Application Support/Pulse Nearby/Devices.json`. The recorder issues a fresh token
+over the selected device link and keeps separate Keychain records for pending transfers.
+The listener prefers the link’s Wi-Fi or Ethernet interface. A direct peer connection alone
+does not provide the private IPv4 subnet required by the recorder.
+
+[Before](docs/my-devices/before.png) and [after](docs/my-devices/after.png) show the 968 × 660
+recorder in WebKit with simulated native responses. The [My Devices panel](docs/my-devices/devices.png)
+is an offscreen render of the SwiftUI view with sample devices.
 
 ## Shared Pulses on Mac
 
@@ -23,7 +55,7 @@ same library in `~/Library/Application Support/Pulse Nearby`. Keep that director
    copies other editors received. Editing a shared beat leaves the recorder original intact.
 
 Desktop remote pairing grants recording access independently of project invitations.
-Personal **My Devices** browsing on Mac and automatic project mirroring remain future work.
+Browsing a desktop draft library and automatic project mirroring remain future work.
 The [recorder before](docs/shared-pulses/recorder-before.png) and
 [recorder with Shared Pulses](docs/shared-pulses/recorder-after.png) show a 968 × 660 WebKit
 fixture with sample projects and simulated native responses.
@@ -35,7 +67,7 @@ uses the Xcode macOS SDK and the native ScreenCaptureKit and AVFoundation framew
 Mac app uses the Developer ID Application identity for team `X5873NL7XM` in
 [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json). The signing certificate and private key
 must be available in the build machine’s keychain. Check out [Pulse](https://github.com/mieweb/pulse)
-alongside this repository at a revision with `scripts/nearby-mac/DesktopWindow.swift`. Use
+alongside this repository at a revision with `scripts/nearby-mac/Devices.swift`. Use
 the official Node 24 distribution with its license file. Run from the desktop workspace root,
 substituting the other checkout’s path for `../pulse` if needed.
 
@@ -50,8 +82,10 @@ codesign -d -r- "$app"
 open "$app"
 ```
 
-The [packager](scripts/build-mac.mjs) builds the recorder, loads the shared SwiftUI editor
-as a signed library on demand and packages the collaboration service and native helpers.
+The [packager](scripts/build-mac.mjs) builds the recorder and signs the SwiftUI library,
+collaboration service and native helpers. On macOS 14 or later, Pulse Desktop loads the
+library at launch. The service starts when there is a saved device record or you open
+My Devices or Shared Pulses.
 The [bundle check](scripts/check-mac.mjs) verifies the identities, helper signatures and
 module entry points, then imports synthetic media and reopens a temporary library. The
 standalone Tauri development command and ordinary Tauri build still work for recorder-only
@@ -156,6 +190,11 @@ verify the new signature first. To remove the stale Screen Recording entry for P
 
 ## Capture from an iPhone
 
+A [linked device](#my-devices-on-mac) can record immediately after you select a frame.
+The original QR flow also works independently.
+
+### Pair by QR
+
 1. Open a project, move the Mac window to the display you want to capture and choose **Pair iPhone**.
    Use **Choose 9:16 frame** to draw the capture area.
 2. Select the Wi-Fi or Ethernet interface and choose **Show QR code**. In the desired copy of
@@ -180,7 +219,7 @@ first. Preview frames are silent, low-resolution JPEGs generated on demand and k
 The Mac sends the full MP4 separately when you finish recording. Earlier macOS versions can
 record without a preview.
 
-### Remembering an iPhone
+### Remembering an iPhone paired by QR
 
 After approval, Pulse Desktop remembers one iPhone. The Mac Keychain holds the TLS identity,
 a hash of the phone token, the selected network and the pending transfer record. Pulse Cam
