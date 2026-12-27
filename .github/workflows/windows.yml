@@ -67,6 +67,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-windows-x64-test
-          path: target/windows-test/*-setup.exe
+          path: |
+            target/windows-test/*-setup.exe
+            target/windows-test/*-setup.exe.sha256
           if-no-files-found: error
           retention-days: 5

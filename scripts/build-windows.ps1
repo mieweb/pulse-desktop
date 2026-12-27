@@ -8,6 +8,9 @@ if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchite
 Set-Location (Resolve-Path (Join-Path $PSScriptRoot '..'))
 $version = (Get-Content -Raw 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+# Tauri runs Cargo from src-tauri, while PowerShell resolves paths from the workspace.
+$target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target)
+$env:CARGO_TARGET_DIR = $target
 $nsis = Join-Path $target 'release/bundle/nsis'
 $folder = if ($TestBuild) { 'windows-test' } else { 'release-assets' }
 $assets = Join-Path $target $folder
