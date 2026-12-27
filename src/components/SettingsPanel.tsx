@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ChevronDown, Crop, Maximize, Mic, MicOff, Monitor, RectangleHorizontal, RectangleVertical, Volume2, VolumeX } from 'lucide-react';
 import type { AppSettings, AspectRatio, AudioDevice, RecordingStatus } from '../types';
-import { isMac, type Capture } from '../hooks/useCapture';
+import { canCapture, isMac, isWindows, type Capture } from '../hooks/useCapture';
 import { ScreenRecordingAccess } from './ScreenRecordingAccess';
 import { Sheet } from './Sheet';
 import { Shutter } from './Shutter';
@@ -74,7 +74,7 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
     await invoke('set_mic_enabled', { enabled: !audioEnabled });
     onSettingsChange({ micEnabled: !audioEnabled });
   };
-  const audioLabel = `${audioEnabled ? 'Mute' : 'Enable'} ${systemAudio ? 'Mac system audio' : 'microphone'}`;
+  const audioLabel = `${audioEnabled ? 'Mute' : 'Enable'} ${systemAudio ? 'system audio' : 'microphone'}`;
 
   return (
     <section className="capture-bar" aria-label="Capture">
@@ -82,7 +82,7 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
         aria-label={'Capture area, ' + label} title="Choose capture area">
         {frame ? <Crop size={18} /> : <Monitor size={18} />} {label} <ChevronDown size={14} />
       </button>
-      <Shutter capture={capture} status={status} disabled={!hasProject || !isMac}
+      <Shutter capture={capture} status={status} disabled={!hasProject || !canCapture}
         onPair={onPair} onError={onError} />
       <div className="audio-option">
         <button disabled={busy || locked} aria-label={audioLabel} title={audioLabel}
@@ -99,7 +99,7 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
       </div>
       {sheet === 'frame' && (
         <Sheet title="Capture area" onClose={() => setSheet(null)}>
-          <p>{frame ? label + ' · ' + frame[2] + ' × ' + frame[3] + ' pt.' : 'Full screen selected.'}
+          <p>{frame ? label + ' · ' + frame[2] + ' × ' + frame[3] + (isWindows ? ' px.' : ' pt.') : 'Full screen selected.'}
             {remoteActive ? ' The remote shutter needs a 9:16 frame.' : !frame && ' Choose a shape, then drag on your display.'}</p>
           <div className="frame-options">
             {frames.map(({ ratio, Icon, label: name }) => (
@@ -109,8 +109,9 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
               </button>
             ))}
           </div>
-          {isMac && <p>Drag the border or grip to pan. The frame is blue when ready and red while
+          {canCapture && <p>Drag the border or grip to pan. The frame is blue when ready and red while
             recording. Its size stays fixed during a take.</p>}
+          {isWindows && <p>Capture uses the primary display. Press Ctrl+Alt and an arrow key in Pulse to pan.</p>}
           {!remoteActive && <button className="secondary-action" disabled={!frame || busy || locked}
             onClick={() => act(async () => {
               await invoke('clear_capture_region');
@@ -147,9 +148,9 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
             </select>
           </label>
           {devices.some(d => d.is_system_audio) && (
-            <p id="mac-audio-scope">Mac system audio records sound from other apps across your Mac, including apps outside the frame. It leaves the microphone off.</p>
+            <p id="mac-audio-scope">System audio records sound from apps across your computer, including apps outside the frame. It leaves the microphone off.</p>
           )}
-          {isMac && <p>Choosing the device microphone in Pulse Cam overrides this setting. You’ll hear your voice in the Pulse Cam project only.</p>}
+          {canCapture && <p>Choosing the device microphone in Pulse Cam overrides this setting. You’ll hear your voice in the Pulse Cam project only.</p>}
           {error && <p role="alert">{error}</p>}
         </Sheet>
       )}

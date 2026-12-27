@@ -53,10 +53,15 @@ pub fn networks() -> Result<Vec<Network>, String> {
     let mut result = Vec::new();
     for interface in if_addrs::get_if_addrs().map_err(|e| e.to_string())? {
         // Darwin assigns enN names to Wi-Fi/Ethernet. Exclude tunnel, loopback and bridge interfaces.
+        #[cfg(target_os = "macos")]
         let physical = interface
             .name
             .strip_prefix("en")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        #[cfg(windows)]
+        let physical = interface
+            .index
+            .is_some_and(crate::windows_devices::physical_lan);
         if let IfAddr::V4(addr) = interface.addr {
             if physical && addr.ip.is_private() && u32::from(addr.netmask) != 0 {
                 result.push(Network {
@@ -1382,7 +1387,10 @@ mod contract_tests {
             .unwrap();
         assert_eq!(&body[..], b"synthetic take");
         std::fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        #[cfg(windows)]
+        std::fs::write(&path, b"replacement").unwrap();
         assert_eq!(
             clip(State(session.clone()), headers.clone(), Path(id))
                 .await

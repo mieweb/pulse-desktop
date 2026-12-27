@@ -28,6 +28,7 @@ impl Take for Fixture {
     }
 }
 
+#[cfg(unix)]
 fn synthetic_fixture() -> (PathBuf, Network, Capture) {
     let dir =
         PathBuf::from(std::env::var_os("PULSE_REMOTE_TEST_DIR").expect("PULSE_REMOTE_TEST_DIR"));
@@ -79,6 +80,7 @@ fn synthetic_fixture() -> (PathBuf, Network, Capture) {
 /// The synthetic MP4 is always returned unchanged.
 /// Pair from invitation.txt, create approve for Mac approval, and create restart
 /// to test a port change without a new QR. Forget the Mac or create done to stop.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a private test directory, a generated MP4 and a LAN client"]
 async fn synthetic_phone_session() {
@@ -252,6 +254,7 @@ fn reconnect_sticks_to_the_approved_interface() {
 /// or op=offline/stop. Read and remove grant.json before the next command. Open
 /// returns the real TLS grant. Create "done" to close all listeners. The fixture
 /// never touches the production Keychain, screen, microphone or user's projects.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires private synthetic media and a My Devices test client"]
 async fn synthetic_linked_session() {

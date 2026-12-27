@@ -1,0 +1,19 @@
+.device-approval, .device-peer {
+  display: grid;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+.device-approval output {
+  text-align: center;
+  font: 650 32px/1.25 ui-monospace, monospace;
+  letter-spacing: .12em;
+}
+.device-peer {
+  border-top: 1px solid var(--separator);
+  padding-top: 14px;
+  gap: 6px;
+}
+.sheet .device-peer footer {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}

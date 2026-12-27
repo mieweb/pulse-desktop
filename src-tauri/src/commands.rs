@@ -14,11 +14,7 @@ use sha2::{Sha256, Digest};
 use std::io::Read;
 use log::{debug, info, warn, error};
 
-#[cfg(target_os = "macos")]
-use crate::capture::macos::ScreenCapturer;
-
-#[cfg(target_os = "windows")]
-use crate::capture::windows::ScreenCapturer;
+use crate::capture::ScreenCapturer;
 
 // Performance thresholds (in milliseconds)
 /// Expected maximum time from hotkey press to recording start (includes all overhead)
@@ -117,9 +113,8 @@ fn press_shutter(app: &AppHandle, input: ShutterInput) -> Result<(), String> {
         // remote_open checks local_recording while holding its session lock. Its
         // nonblocking active() check here makes claiming either shutter exclusive.
         let mut shutter = LOCAL_SHUTTER.lock().unwrap();
-        #[cfg(target_os = "macos")]
         if crate::remote::active() {
-            return Err("Close Desktop remote on the iPhone or pause the remote on the Mac.".into());
+            return Err("Close the remote on the linked device or pause remote recording here.".into());
         }
         if IS_INITIALIZING.load(Ordering::SeqCst) {
             return Err("Wait for screen capture to be ready.".into());
@@ -168,12 +163,8 @@ async fn record_local_take(
     pressed_at: Instant,
 ) -> Result<(), (&'static str, String)> {
     let state = app.state::<AppState>();
-    #[cfg(target_os = "macos")]
     let mut take_frame = crate::frame::TakeFrame::begin(app).map_err(|e| ("CAPTURE_ERROR", e))?;
-    #[cfg(target_os = "macos")]
     let region = take_frame.selected();
-    #[cfg(not(target_os = "macos"))]
-    let region = state.capture_region.lock().unwrap().selected;
     let project = state.current_project.lock().unwrap().clone().ok_or((
         "CAPTURE_ERROR",
         "Select a project before recording.".to_owned(),
@@ -183,7 +174,6 @@ async fn record_local_take(
     let device = state.selected_audio_device.lock().unwrap().clone();
     let prepared = state.capturer.lock().unwrap().take();
     // An earlier project's background preparation can finish after a newer one.
-    #[cfg(target_os = "macos")]
     let prepared = prepared.filter(|capturer| {
         capturer.matches_configuration(&directory, mic, device.as_deref(), region)
     });
@@ -215,7 +205,6 @@ async fn record_local_take(
         .start_recording(region)
         .await
         .map_err(|e| ("CAPTURE_ERROR", e))?;
-    #[cfg(target_os = "macos")]
     capturer.attach_frame(&mut take_frame);
     *state.last_activity.lock().unwrap() = Instant::now();
     let elapsed = pressed_at.elapsed();
@@ -224,7 +213,6 @@ async fn record_local_take(
     }
 
     let _ = released.await;
-    #[cfg(target_os = "macos")]
     drop(take_frame);
     let _ = events::emit_status(app, "saving");
     let (path, duration_seconds) = capturer
@@ -406,7 +394,6 @@ pub async fn set_audio_device(app: AppHandle, device_id: String, state: State<'_
 
 // Do not recreate a stream on every mouse event. A local start always checks
 // the prepared configuration against the current selection before reusing it.
-#[cfg(target_os = "macos")]
 pub(crate) fn prepare_moved_frame(app: AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -617,9 +604,7 @@ pub async fn open_file(path: String) -> Result<(), String> {
     
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(&["/C", "start", "", &expanded_path])
-            .spawn()
+        tauri_plugin_opener::open_path(&expanded_path, None::<&str>)
             .map_err(|e| format!("Failed to open file: {}", e))?;
     }
     
@@ -650,6 +635,47 @@ fn display_frame(window: &tauri::WebviewWindow, region: screen_capture::CaptureR
     Ok(SelectedFrame { display_id, x: region.x, y: region.y, width: region.width, height: region.height })
 }
 
+#[cfg(windows)]
+fn display_frame(window: &tauri::WebviewWindow, region: screen_capture::CaptureRegion) -> Result<SelectedFrame, String> {
+    let screen = window.primary_monitor().map_err(|e| e.to_string())?.ok_or("Primary display unavailable")?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let origin = window.inner_position().map_err(|e| e.to_string())?;
+    windows_frame(region, scale, (origin.x, origin.y), (screen.size().width, screen.size().height))
+}
+
+/// The WebView reports logical pixels. The capture API needs physical pixels, with a
+/// portrait ratio that still passes the remote's one-pixel check at fractional DPI.
+#[cfg(any(windows, test))]
+fn windows_frame(region: screen_capture::CaptureRegion, scale: f64, origin: (i32, i32), bounds: (u32, u32)) -> Result<SelectedFrame, String> {
+    let screen_capture::CaptureRegion { x, y, width, height } = region;
+    let to_px = |n: u32| (n as f64 * scale).round() as u32;
+    let invalid = "Choose a frame that fits on the primary display.";
+    let x = to_px(x).checked_add_signed(origin.0).ok_or(invalid)?;
+    let y = to_px(y).checked_add_signed(origin.1).ok_or(invalid)?;
+    let mut w = to_px(width);
+    let mut h = to_px(height);
+    if (16 * i64::from(width) - 9 * i64::from(height)).abs() <= 16 {
+        w = (h as f64 * 9.0 / 16.0).round() as u32;
+    } else if (9 * i64::from(width) - 16 * i64::from(height)).abs() <= 16 {
+        h = (w as f64 * 9.0 / 16.0).round() as u32;
+    }
+    if w < 16 || h < 16 || w > bounds.0 || h > bounds.1 ||
+        x.saturating_add(w) > bounds.0.saturating_add(2) ||
+        y.saturating_add(h) > bounds.1.saturating_add(2) {
+        return Err(invalid.into());
+    }
+    Ok(SelectedFrame { display_id: 0, x: x.min(bounds.0 - w), y: y.min(bounds.1 - h), width: w, height: h })
+}
+
+#[test]
+fn windows_selector_scales_portrait_and_rejects_offscreen_input() {
+    let rect = || screen_capture::CaptureRegion { x: 12, y: 30, width: 257, height: 455 };
+    let frame = windows_frame(rect(), 1.5, (0, 0), (1920, 1080)).unwrap();
+    assert_eq!((frame.x, frame.y, frame.width, frame.height), (18, 45, 384, 683));
+    assert!(windows_frame(rect(), 1.5, (1900, 0), (1920, 1080)).is_err());
+    assert!(windows_frame(rect(), 1.5, (-100, 0), (1920, 1080)).is_err());
+}
+
 /// Set capture region for recording
 #[tauri::command]
 pub async fn set_capture_region(
@@ -662,14 +688,8 @@ pub async fn set_capture_region(
     height: u32,
 ) -> Result<(), String> {
     if local_recording() { return Err("Stop recording before reframing.".into()); }
-    #[cfg(target_os = "macos")]
     let frame = display_frame(&window, screen_capture::CaptureRegion { x, y, width, height })?;
-    #[cfg(not(target_os = "macos"))]
-    let frame = SelectedFrame { display_id: 0, x, y, width, height };
-    #[cfg(target_os = "macos")]
     crate::frame::select(&app, Some(frame))?;
-    #[cfg(not(target_os = "macos"))]
-    { state.capture_region.lock().unwrap().selected = Some(frame); }
     info!("📏 Capture region set: {}x{} at ({}, {})", width, height, x, y);
     
     // Re-initialize capturer with new region
@@ -685,10 +705,7 @@ pub async fn set_capture_region(
 #[tauri::command]
 pub async fn clear_capture_region(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if local_recording() { return Err("Stop recording before reframing.".into()); }
-    #[cfg(target_os = "macos")]
     crate::frame::select(&app, None)?;
-    #[cfg(not(target_os = "macos"))]
-    { state.capture_region.lock().unwrap().selected = None; }
     info!("🖥️ Capture region cleared - using full screen");
     
     // Re-initialize capturer for full screen
@@ -720,6 +737,12 @@ pub async fn get_capture_region(
         }
         return Ok(Some((frame.x - origin.x, frame.y - origin.y, frame.width, frame.height)));
     }
+    #[cfg(windows)]
+    if window.label() == "region_selector" {
+        let scale = window.scale_factor().map_err(|e| e.to_string())?;
+        let point = |n: u32| (n as f64 / scale).round() as u32;
+        return Ok(Some((point(frame.x), point(frame.y), point(frame.width), point(frame.height))));
+    }
     Ok(Some((frame.x, frame.y, frame.width, frame.height)))
 }
 
@@ -742,10 +765,14 @@ pub async fn open_region_selector(
         return existing.set_focus().map_err(|e| e.to_string());
     }
     let main = app.get_webview_window("main").ok_or("Main window is unavailable")?;
+    #[cfg(windows)]
+    let monitor = main.primary_monitor().map_err(|e| e.to_string())?.ok_or("Primary display unavailable")?;
+    #[cfg(target_os = "macos")]
     let monitor = main.current_monitor().map_err(|e| e.to_string())?.ok_or("Display unavailable")?;
     let builder = WebviewWindowBuilder::new(&app, "region_selector", WebviewUrl::App(url.into()));
-    #[cfg(target_os = "macos")]
     let builder = builder.transparent(true);
+    #[cfg(windows)]
+    let builder = builder.content_protected(true);
     let window = builder
     .title("Select Capture Region")
     .resizable(false)
@@ -757,7 +784,6 @@ pub async fn open_region_selector(
     .focused(true)
     .build()
     .map_err(|e| format!("Failed to create region selector window: {}", e))?;
-    #[cfg(target_os = "macos")]
     {
         if let Err(error) = crate::frame::selecting(&app, true) {
             let _ = window.destroy();
@@ -1555,7 +1581,8 @@ fn calculate_video_duration(file_path: &std::path::Path) -> Result<u64, String> 
 #[cfg(not(target_os = "macos"))]
 fn calculate_video_duration(file_path: &std::path::Path) -> Result<u64, String> {
     // Fallback for non-macOS platforms
-    estimate_duration_from_file_size(std::fs::metadata(file_path)?.len())
+    let metadata = std::fs::metadata(file_path).map_err(|e| e.to_string())?;
+    Ok(estimate_duration_from_file_size(metadata.len()))
 }
 
 // Helper function to estimate duration from file size (fallback)

@@ -1,23 +1,13 @@
-// Hotkey module - global hotkey registration and handling
+// The active Ctrl/Cmd+Shift+R registration is in commands::setup_global_shortcut.
 
 #[cfg(target_os = "macos")]
 pub mod macos;
-
-#[cfg(target_os = "windows")]
-pub mod windows;
 
 #[allow(unused)]
 #[cfg(target_os = "macos")]
 mod platform {
     pub use super::macos::*;
 }
-
-#[allow(unused)]
-#[cfg(target_os = "windows")]
-mod platform {
-    pub use super::windows::*;
-}
-
 
 pub type HotkeyCallback = Box<dyn Fn(bool) + Send + 'static>;
 

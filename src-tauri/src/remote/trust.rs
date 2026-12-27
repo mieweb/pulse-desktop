@@ -2,7 +2,9 @@
 //! items. The TLS identity, token hash and pending clip always belong to one peer.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{net::Ipv4Addr, os::unix::fs::MetadataExt, path::PathBuf, sync::Mutex};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::{net::Ipv4Addr, path::PathBuf, sync::Mutex};
 use uuid::Uuid;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +38,7 @@ pub(super) struct Ready {
     modified: (i64, i64),
 }
 
+#[cfg(unix)]
 impl Ready {
     pub fn completed(id: Uuid, path: PathBuf) -> Result<Self, String> {
         let metadata = path
@@ -68,6 +71,74 @@ impl Ready {
             && metadata.len() == self.len
             && (metadata.mtime(), metadata.mtime_nsec()) == self.modified)
             .then_some((file, self.len))
+    }
+}
+
+#[cfg(windows)]
+impl Ready {
+    // Refuse redirected paths and keep the exact handle open while streaming.
+    // File IDs survive process restarts and distinguish a replacement with the same name.
+    fn checked(id: Uuid, path: PathBuf) -> Option<(Self, std::fs::File)> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::*;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+            .ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file owns a live handle. The call writes exactly one BY_HANDLE_FILE_INFORMATION.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+            || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                != 0
+        {
+            return None;
+        }
+        let high_low = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
+        let written = info.ftLastWriteTime;
+        let created = info.ftCreationTime;
+        let checked = Self {
+            id,
+            path,
+            device: info.dwVolumeSerialNumber.into(),
+            inode: high_low(info.nFileIndexHigh, info.nFileIndexLow),
+            len: high_low(info.nFileSizeHigh, info.nFileSizeLow),
+            modified: (
+                high_low(written.dwHighDateTime, written.dwLowDateTime) as i64,
+                high_low(created.dwHighDateTime, created.dwLowDateTime) as i64,
+            ),
+        };
+        Some((checked, file))
+    }
+
+    pub fn completed(id: Uuid, path: PathBuf) -> Result<Self, String> {
+        Self::checked(id, path)
+            .map(|(ready, _)| ready)
+            .ok_or_else(|| "Recorded clip is unavailable".into())
+    }
+
+    pub async fn open(&self) -> Option<(tokio::fs::File, u64)> {
+        let (id, path) = (self.id, self.path.clone());
+        let (current, file) = tokio::task::spawn_blocking(move || Self::checked(id, path))
+            .await
+            .ok()??;
+        (current.device == self.device
+            && current.inode == self.inode
+            && current.len == self.len
+            && current.modified == self.modified)
+            .then(|| (tokio::fs::File::from_std(file), self.len))
+    }
+}
+
+#[cfg(all(not(test), windows))]
+impl Store {
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        crate::windows_devices::storage::load(&self.account())
+    }
+
+    fn write(&self, bytes: Option<Vec<u8>>) -> Result<(), String> {
+        crate::windows_devices::storage::save(&self.account(), bytes.as_deref())
     }
 }
 
@@ -164,7 +235,7 @@ impl Store {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 impl Store {
     const SERVICE: &'static str = "com.horner.pulse-desktop.remote.v1";
     const NOT_FOUND: i32 = -25300; // errSecItemNotFound

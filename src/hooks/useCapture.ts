@@ -3,6 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AspectRatio } from '../types';
 
 export const isMac = navigator.platform.includes('Mac');
+export const isWindows = navigator.platform.startsWith('Win');
+export const canCapture = isMac || isWindows;
 export type RemoteStatus = {
   linked?: boolean;
   qr: string | null;
@@ -32,7 +34,7 @@ export function useCapture() {
     try {
       const [region, status] = await Promise.all([
         invoke<Frame | null>('get_capture_region'),
-        isMac ? invoke<RemoteStatus | null>('remote_status') : null,
+        canCapture ? invoke<RemoteStatus | null>('remote_status') : null,
       ]);
       if (request.current === id) {
         setFrame(region);

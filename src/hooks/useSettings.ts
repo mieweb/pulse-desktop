@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AppSettings } from '../types';
 import { useActivity } from './useActivity';
 
-const DEFAULT_OUTPUT_FOLDER = '~/Movies/PushToHold'; // macOS default
+const DEFAULT_OUTPUT_FOLDER = navigator.platform.startsWith('Win') ? '~/Videos/PushToHold' : '~/Movies/PushToHold';
 
 /**
  * Hook to manage app settings

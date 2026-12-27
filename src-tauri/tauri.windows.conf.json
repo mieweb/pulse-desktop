@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": {
+      "../target/windows-devices/node.exe": "windows-devices/node.exe",
+      "../target/windows-devices/devices.cjs": "windows-devices/devices.cjs",
+      "../target/windows-devices/Third Party Notices.txt": "windows-devices/Third Party Notices.txt"
+    }
+  }
+}

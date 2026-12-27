@@ -3165,6 +3165,8 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "uuid",
+ "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3625,6 +3627,7 @@ dependencies = [
  "cc",
  "log",
  "serde",
+ "windows",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Crop, MousePointer2, QrCode, Smartphone } from 'lucide-react';
-import { isMac, type Capture } from '../hooks/useCapture';
+import { canCapture, isMac, type Capture } from '../hooks/useCapture';
 import type { RecordingStatus } from '../types';
 
 interface ShutterProps {
@@ -20,7 +20,7 @@ export function Shutter({ capture, status, disabled, onPair, onError }: ShutterP
   const held = useRef<Take | null>(null);
   const [mode, setMode] = useState<Mode | null>(null);
   const pressed = mode !== null;
-  const canPan = isMac && capture.frame !== null;
+  const canPan = canCapture && capture.frame !== null;
 
   const clear = useCallback(() => {
     held.current = null;

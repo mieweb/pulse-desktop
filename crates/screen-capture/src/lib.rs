@@ -4,7 +4,7 @@
 //! 
 //! Native, efficient screen recording to MP4 using platform APIs:
 //! - macOS: ScreenCaptureKit + AVAssetWriter
-//! - Windows: Desktop Duplication API + Media Foundation
+//! - Windows: desktop GDI + Media Foundation
 //! 
 //! ## Features
 //! - Direct MP4 encoding (no transcoding)
@@ -45,8 +45,10 @@ pub use macos::bridge::StopMarker;
 use macos::NativeRecorder;
 #[cfg(target_os = "windows")]
 use windows::NativeRecorder;
+#[cfg(target_os = "windows")]
+pub use windows::{preview_jpeg, StopMarker};
 
-/// Reserved picker ID. Only a local, explicit selection replaces the microphone with Mac playback.
+/// Reserved picker ID. Only a local, explicit selection replaces the microphone with system playback.
 pub const SYSTEM_AUDIO_ID: &str = "pulse:mac-system-audio";
 
 /// Matches SCAudioSource in SCRecorder.h. Only this category crosses the pairing,
@@ -94,7 +96,7 @@ pub struct RecordingConfig {
     /// Enable the selected audio source (default: false)
     pub capture_microphone: bool,
     
-    /// Microphone device ID, SYSTEM_AUDIO_ID for Mac playback, or None for the default mic
+    /// Microphone device ID, SYSTEM_AUDIO_ID for system playback, or None for the default mic
     pub microphone_device_id: Option<String>,
 }
 
@@ -119,7 +121,7 @@ impl Default for RecordingConfig {
     }
 }
 
-/// Screen region in display-local logical points, measured from the upper-left.
+/// Screen region in display-local units (macOS points or Windows physical pixels), measured from the upper-left.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct CaptureRegion {
@@ -175,8 +177,7 @@ pub fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
     
     #[cfg(target_os = "windows")]
     {
-        // TODO: Implement for Windows
-        Err("Audio device enumeration not yet implemented for Windows".to_string())
+        windows::audio_devices()
     }
     
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -224,7 +225,7 @@ pub fn preview_jpeg(display_id: u32, region: CaptureRegion) -> Result<Vec<u8>, S
     Ok(jpeg)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn preview_jpeg(_display_id: u32, _region: CaptureRegion) -> Result<Vec<u8>, String> {
     Err("Screen preview requires macOS 14 or later.".into())
 }
@@ -270,10 +271,9 @@ impl Recorder {
         Ok(())
     }
     
-    /// Pan a running Mac recording on a blocking worker. The origin is in
-    /// display-local points. Keep the same display, width and height throughout
+    /// Pan a running recording on a blocking worker. The origin is in
+    /// display-local units. Keep the same display, width and height throughout
     /// the take, and only publish the new position once this returns success.
-    #[cfg(target_os = "macos")]
     pub fn pan_to(&mut self, display_id: u32, region: CaptureRegion) -> Result<(), String> {
         if self.state != RecordingState::Recording {
             return Err("Recorder is not recording".into());
@@ -284,7 +284,6 @@ impl Recorder {
     }
 
     /// Obtain a release signal before handing the recorder to a pan worker.
-    #[cfg(target_os = "macos")]
     pub fn stop_marker(&self) -> Option<StopMarker> {
         if self.state != RecordingState::Recording {
             return None;
