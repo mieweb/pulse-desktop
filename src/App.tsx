@@ -56,7 +56,8 @@ function Workspace() {
     return choice ? choice === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   });
   const locked = recording.status === 'recording' || recording.status === 'saving' || capture.phase === 'recording';
-  const error = recording.error?.message || library.error || capture.error;
+  const error = recording.error?.message || library.error || capture.error ||
+    (isWindows && capture.remote?.message);
   const needsScreenAccess = isMac && recording.error?.code === 'screen-capture-permission';
   const pairLabel = capture.remote?.linked
     ? capture.remote.previewing ? 'Live on linked device' : 'My Devices remote'

@@ -7,7 +7,7 @@ use ::windows::{
     Win32::{Foundation::E_FAIL, Media::MediaFoundation::*, Storage::FileSystem::MoveFileW},
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -29,6 +29,30 @@ impl Drop for Foundation {
         unsafe {
             let _ = MFShutdown();
         }
+    }
+}
+
+/// Read the presentation length of a finalized local movie, including any edit
+/// list or audio padding. No decoder or external command is needed.
+pub fn video_duration_ms(path: &Path) -> std::result::Result<u64, String> {
+    let _com = super::Apartment::open()?;
+    let ticks = presentation_duration(path)
+        .map_err(|e| format!("Cannot read the movie duration with Media Foundation: {e}"))?;
+    // MF_PD_DURATION is in 100 ns units. Reject absent or indefinite lengths
+    // instead of storing them in the timeline as a measured duration.
+    if ticks == 0 || ticks > i64::MAX as u64 {
+        return Err("The movie has no finite presentation duration.".into());
+    }
+    Ok(((ticks + 5_000) / 10_000).max(1))
+}
+
+fn presentation_duration(path: &Path) -> Result<u64> {
+    let _mf = Foundation::start()?;
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
+        let duration = reader
+            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)?;
+        u64::try_from(&duration)
     }
 }
 
@@ -214,7 +238,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synthetic_take_contains_decodable_h264_and_aac() {
+    fn synthetic_take_has_half_second_duration_and_decodable_h264_and_aac() {
         let _com = super::super::Apartment::open().expect("Initialize COM");
         let _mf = Foundation::start().expect("Initialize Media Foundation");
         let path = std::env::temp_dir().join(format!("Pulse test-影片-{}.mp4", std::process::id()));
@@ -243,6 +267,13 @@ mod tests {
         assert!(!path.exists());
         writer.finish().expect("Finalize and publish the MP4");
         let _cleanup = Stage(path.clone());
+        // 15 frames at 30 fps. Allow for AAC encoder priming and final samples,
+        // but reject the old file-size estimate's one-second minimum.
+        let duration = video_duration_ms(&path).expect("Read the finalized presentation duration");
+        assert!(
+            (480..=580).contains(&duration),
+            "Duration was {duration} ms"
+        );
         unsafe {
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_path()), None)
                 .expect("Reopen the encoded MP4");

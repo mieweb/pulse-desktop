@@ -86,7 +86,11 @@ impl ScreenCapturer {
     }
 
     /// Returns false if the shutter was released during Windows initialization.
-    pub async fn start_recording(&mut self, region: Option<SelectedFrame>) -> Result<bool, String> {
+    pub async fn start_recording(
+        &mut self,
+        region: Option<SelectedFrame>,
+        #[cfg(windows)] ended: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<bool, String> {
         if self.is_recording {
             return Err("Already recording".to_string());
         }
@@ -110,7 +114,9 @@ impl ScreenCapturer {
 
         if let Some(ref mut recorder) = self.recorder {
             #[cfg(windows)]
-            if !recorder.lock().unwrap().start_with_marker(crate::commands::arm_local_stop)? {
+            if !recorder.lock().unwrap().start_monitored(crate::commands::arm_local_stop, move || {
+                let _ = ended.send(());
+            })? {
                 return Ok(false);
             }
             #[cfg(target_os = "macos")]

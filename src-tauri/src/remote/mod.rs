@@ -249,6 +249,8 @@ pub async fn close_linked(link: Option<String>, forget: bool) {
 }
 
 struct MacTake {
+    #[cfg(windows)]
+    ended: Option<tokio::sync::oneshot::Receiver<()>>,
     take_frame: TakeFrame,
     recorder: Arc<std::sync::Mutex<Recorder>>,
     audio_source: AudioSource,
@@ -257,6 +259,11 @@ struct MacTake {
 }
 
 impl Take for MacTake {
+    #[cfg(windows)]
+    fn take_completion(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.ended.take()
+    }
+
     fn audio_source(&self) -> AudioSource {
         self.audio_source
     }
@@ -357,10 +364,22 @@ fn start_recorder(app: AppHandle) -> Start {
         };
         let audio_source = config.audio_source();
         let mut recorder = Recorder::new(config)?;
+        #[cfg(windows)]
+        let (notify, ended) = tokio::sync::oneshot::channel();
+        #[cfg(windows)]
+        recorder.start_monitored(
+            |_| {},
+            move || {
+                let _ = notify.send(());
+            },
+        )?;
+        #[cfg(target_os = "macos")]
         recorder.start()?;
         let recorder = Arc::new(std::sync::Mutex::new(recorder));
         take_frame.attach(&recorder);
         Ok(Box::new(MacTake {
+            #[cfg(windows)]
+            ended: Some(ended),
             take_frame,
             recorder,
             audio_source,

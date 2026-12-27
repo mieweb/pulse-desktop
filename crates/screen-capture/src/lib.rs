@@ -46,7 +46,7 @@ use macos::NativeRecorder;
 #[cfg(target_os = "windows")]
 use windows::NativeRecorder;
 #[cfg(target_os = "windows")]
-pub use windows::{preview_jpeg, StopMarker};
+pub use windows::{preview_jpeg, video_duration_ms, StopMarker};
 
 /// Reserved picker ID. Only a local, explicit selection replaces the microphone with system playback.
 pub const SYSTEM_AUDIO_ID: &str = "pulse:mac-system-audio";
@@ -274,11 +274,17 @@ impl Recorder {
     /// Arm the local shutter before blocking on Windows native initialization.
     /// A cancelled startup stays idle and may be retried with a fresh marker.
     #[cfg(windows)]
-    pub fn start_with_marker(&mut self, arm: impl FnOnce(StopMarker)) -> Result<bool, String> {
+    /// The completion callback wakes the owner even if a device error ends the
+    /// worker before shutter release. The owner still calls stop to join it.
+    pub fn start_monitored(
+        &mut self,
+        arm: impl FnOnce(StopMarker),
+        ended: impl FnOnce() + Send + 'static,
+    ) -> Result<bool, String> {
         if self.state != RecordingState::Idle {
             return Err("Recorder is already running".into());
         }
-        let started = self.native.start_with_marker(arm)?;
+        let started = self.native.start_monitored(arm, ended)?;
         if started {
             self.state = RecordingState::Recording;
         }

@@ -222,8 +222,14 @@ async fn record_local_take(
         *state.capturer.lock().unwrap() = Some(capturer);
         return Ok(());
     }
+    #[cfg(windows)]
+    let (notify, ended) = oneshot::channel();
     if !capturer
-        .start_recording(region)
+        .start_recording(
+            region,
+            #[cfg(windows)]
+            notify,
+        )
         .await
         .map_err(|e| ("CAPTURE_ERROR", e))?
     {
@@ -239,6 +245,9 @@ async fn record_local_take(
         warn!("Screen capture took {elapsed:?} to start");
     }
 
+    #[cfg(windows)]
+    wait_for_release_or_exit(released, ended).await;
+    #[cfg(target_os = "macos")]
     let _ = released.await;
     drop(take_frame);
     let _ = events::emit_status(app, "saving");
@@ -286,11 +295,34 @@ async fn record_local_take(
     Ok(())
 }
 
+// Always join through stop_recording, including when the microphone or
+// video writer fails while a hands-free take is still active.
+#[cfg(any(windows, test))]
+async fn wait_for_release_or_exit(released: oneshot::Receiver<()>, ended: oneshot::Receiver<()>) {
+    tokio::select! {
+        _ = released => (),
+        _ = ended => (),
+    }
+}
+
 #[cfg(test)]
 mod shutter_tests {
     use super::{lock_destination, LocalShutter, ShutterInput::*};
     use std::sync::Mutex;
     use tokio::sync::oneshot::error::TryRecvError;
+
+    #[tokio::test]
+    async fn worker_exit_ends_a_take_without_waiting_for_the_user_to_release() {
+        for input in [HandsFree, Button, Shortcut] {
+            let mut shutter = LocalShutter::Idle;
+            let released = shutter.press(input).unwrap();
+            let (notify, ended) = tokio::sync::oneshot::channel();
+            notify.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1),
+                super::wait_for_release_or_exit(released, ended)).await.unwrap();
+            assert!(shutter.press(input).is_err(), "the worker still owns cleanup");
+        }
+    }
 
     #[test]
     fn destination_is_locked_until_the_take_finishes_saving() {
@@ -1503,8 +1535,17 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
             // Create timeline entry for new file
             let entry_id = uuid::Uuid::new_v4().to_string();
             
-            // Calculate actual video duration
-            let duration_ms = match calculate_video_duration(&file_path) {
+            #[cfg(not(windows))]
+            let measured = calculate_video_duration(&file_path);
+            // Windows needs a COM worker separate from the WebView's single-threaded apartment.
+            #[cfg(windows)]
+            let measured = tauri::async_runtime::spawn_blocking(move || {
+                calculate_video_duration(&file_path)
+            })
+            .await
+            .map_err(|e| format!("Duration reader stopped: {e}"))
+            .and_then(|result| result);
+            let duration_ms = match measured {
                 Ok(duration) => {
                     info!("📊 Calculated actual video duration: {}ms", duration);
                     duration
@@ -1608,11 +1649,22 @@ fn calculate_video_duration(file_path: &std::path::Path) -> Result<u64, String> 
     Ok((duration_seconds * 1000.0) as u64) // Convert to milliseconds
 }
 
-#[cfg(not(target_os = "macos"))]
-fn calculate_video_duration(file_path: &std::path::Path) -> Result<u64, String> {
-    // Fallback for non-macOS platforms
-    let metadata = std::fs::metadata(file_path).map_err(|e| e.to_string())?;
-    Ok(estimate_duration_from_file_size(metadata.len()))
+#[cfg(windows)]
+use screen_capture::video_duration_ms as calculate_video_duration;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn calculate_video_duration(_file_path: &std::path::Path) -> Result<u64, String> {
+    Err("No video metadata reader is available on this platform.".into())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn an_empty_movie_has_no_measured_duration() {
+    let path = std::env::temp_dir().join(format!("Pulse-empty-{}.mp4", uuid::Uuid::new_v4()));
+    drop(fs::File::create_new(&path).unwrap());
+    let duration = calculate_video_duration(&path);
+    fs::remove_file(path).unwrap();
+    assert!(duration.is_err(), "Only reconciliation may supply an estimate");
 }
 
 // Helper function to estimate duration from file size (fallback)

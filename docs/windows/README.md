@@ -18,6 +18,11 @@ inside the selected frame. Keep the Windows session unlocked during recording.
    Choose a 9:16 frame to preview or record remotely. Current phones call this **Mac display**
    even for a linked PC. The separate QR pairing and Shared Pulses editor remain Mac-only.
 
+If the microphone or encoder stops, Pulse ends the take and reports the problem. Check
+the selected device before recording again. The project reads the duration of newly
+discovered clips from the movie metadata, with a size estimate only when the duration
+is unavailable. Existing timeline entries keep their saved durations.
+
 ## Build and test
 
 Install Visual Studio C++ Build Tools with a Windows SDK, stable Rust for x64 MSVC, the official

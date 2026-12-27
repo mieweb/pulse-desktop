@@ -4,6 +4,8 @@ mod audio;
 mod desktop;
 mod movie;
 
+pub use movie::video_duration_ms;
+
 use crate::{AudioDevice, AudioSource, CaptureRegion, RecordingConfig};
 use ::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use std::{
@@ -91,10 +93,14 @@ impl NativeRecorder {
     }
 
     pub fn start(&mut self) -> Result<(), String> {
-        self.start_with_marker(|_| {}).map(|_| ())
+        self.start_monitored(|_| {}, || {}).map(|_| ())
     }
 
-    pub fn start_with_marker(&mut self, arm: impl FnOnce(StopMarker)) -> Result<bool, String> {
+    pub fn start_monitored(
+        &mut self,
+        arm: impl FnOnce(StopMarker),
+        ended: impl FnOnce() + Send + 'static,
+    ) -> Result<bool, String> {
         if self.session.is_some() {
             return Err("Already recording.".into());
         }
@@ -115,7 +121,11 @@ impl NativeRecorder {
         let (ready, started) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("Windows capture".into())
-            .spawn(move || record(config, region, run, receive, ready))
+            .spawn(move || {
+                let result = record(config, region, run, receive, ready);
+                ended();
+                result
+            })
             .map_err(|e| e.to_string())?;
         let Ok(started) = started.recv() else {
             let result = worker.join().map_err(|_| "Windows capture failed.")?;
@@ -310,7 +320,9 @@ mod tests {
         })
         .unwrap();
         for _ in 0..2 {
-            assert!(!recorder.start_with_marker(|marker| marker.mark()).unwrap());
+            assert!(!recorder
+                .start_monitored(|marker| marker.mark(), || {})
+                .unwrap());
             assert_eq!(recorder.state(), crate::RecordingState::Idle);
             assert!(!path.exists());
         }
