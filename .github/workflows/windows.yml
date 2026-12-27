@@ -33,7 +33,9 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target/release
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
           key: windows-x64-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
           restore-keys: |
             windows-x64-${{ hashFiles('Cargo.lock') }}-
@@ -47,14 +49,14 @@ jobs:
           node --test scripts/windows-devices/service.test.mjs
           npm run build
       - name: Exercise Media Foundation, frame geometry and device storage
-        run: cargo test --locked --release --workspace
+        run: cargo test --locked --release --workspace --no-fail-fast
       - name: Build the NSIS test installer
-        run: npm run tauri -- build --bundles nsis -- --locked
+        run: ./scripts/build-windows.ps1 -TestBuild
       - name: Check installed app and device service in isolation
         run: ./scripts/test-windows-install.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-windows-x64-test
-          path: target/release/bundle/nsis/*-setup.exe
+          path: target/windows-test/*-setup.exe
           if-no-files-found: error
           retention-days: 5

@@ -6,7 +6,7 @@ Cross-platform native video screen capture for Rust.
 
 - ✅ **Native APIs**: Uses platform-specific APIs for maximum performance
   - **macOS**: ScreenCaptureKit + AVAssetWriter
-  - **Windows**: Desktop Duplication API + Media Foundation
+  - **Windows**: GDI capture, Media Foundation encoding and WASAPI audio
 - ✅ **Direct MP4 encoding**: No transcoding overhead
 - ✅ **Hardware acceleration**: Uses VideoToolbox (macOS) and Media Foundation (Windows)
 - ✅ **Retina/HiDPI support**: Proper scaling on high-resolution displays
@@ -121,16 +121,44 @@ blue pixels outside the crop and blank edges caused by incorrect scaling.
 - Screen Recording permission granted
 
 ### Windows
-- Windows 10+ (for Desktop Duplication API)
-- DirectX 11 compatible GPU
+
+Use Windows 10 version 2004 or later with Media Foundation installed and an interactive
+desktop. Windows N editions need the Media Feature Pack. A Windows build uses the MSVC
+Rust toolchain and Windows SDK. The recorder uses the primary display only. Display ID
+zero selects that monitor. Pass physical pixels measured from its top left.
+
+A take runs on one COM worker. GDI copies the selected rectangle and the cursor into a
+reusable bitmap. The Media Foundation sink encodes H.264 and optional AAC, using hardware
+transforms when available. The crop moves during recording while its size stays fixed.
+The encoder rounds dimensions to even pixels and scales down to fit 3840 × 2160. The
+selected area must be at least 16 × 16. Pulse writes a temporary `.writing` file next to
+the destination and publishes it only after finalization. If the destination was claimed
+in the meantime, the error includes the recovery path for the finished movie.
+
+The microphone picker lists active Windows inputs. Choosing **Windows system audio**
+records playback through the default output device, including any Pulse sounds.
+WASAPI supplies 48 kHz stereo PCM to the AAC encoder. Muting avoids opening an audio
+device. The independent preview produces a 270 × 480 JPEG in memory without audio.
+
+Run `cargo test --workspace --locked` from the repository root on Windows. The native
+tests encode synthetic frames and PCM, decode both streams, check preview JPEG output
+and exercise pan bounds without opening a desktop or an audio device.
+
+Before shipping, use a test account with a blank desktop and generated test content.
+Check that the selected area, the preview and the saved movie agree at 100% and 150%
+display scaling. Drag the border or grip during a take, then move the frame using
+**Ctrl+Alt+Arrow** with Pulse in front. Confirm the border stays out of the movie, the
+center remains clickable, clips play at their recorded duration, and separate muted,
+microphone and system-audio takes contain the expected sound. Check a second take and
+a remote stop. A locked desktop, exclusive fullscreen games and protected video can
+produce blank frames or a capture error.
 
 ## Implementation Status
 
 - [x] API design
 - [x] Project structure
-- [ ] macOS ScreenCaptureKit implementation
-- [ ] Windows Desktop Duplication implementation
-- [ ] Audio capture support
+- [x] macOS ScreenCaptureKit implementation
+- [ ] Windows recording and audio on a physical test machine
 - [ ] Pause/resume functionality
 - [ ] Multiple monitor selection
 
@@ -141,7 +169,7 @@ screen-capture/
 ├── src/
 │   ├── lib.rs           # Public API, cross-platform types
 │   ├── macos.rs         # ScreenCaptureKit + AVAssetWriter
-│   └── windows.rs       # Desktop Duplication + Media Foundation
+│   └── windows/         # GDI, WASAPI, WIC and Media Foundation
 ├── examples/
 │   ├── basic.rs         # Simple recording example
 │   └── region.rs        # Region capture example

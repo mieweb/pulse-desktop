@@ -1,9 +1,10 @@
 # Pulse Desktop
 
-Pulse Desktop captures a Mac display or a selected region as H.264 MP4. Choose a project and hold
+Pulse Desktop records a display or a selected region as H.264 MP4 on Mac and Windows. Choose a project and hold
 the red shutter or `Cmd+Shift+R`. Release to save the clip in `~/Movies/PushToHold/<project>`.
 A linked phone or tablet can preview and record the selected area from [Pulse](https://github.com/mieweb/pulse).
-The Windows capture backend is still a stub.
+On Windows, use `Ctrl+Shift+R`. Recordings go to Videos in the PushToHold project folder.
+See [Windows recording, linking and installation](docs/windows/README.md).
 
 ## My Devices on Mac
 

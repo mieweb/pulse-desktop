@@ -14,10 +14,11 @@ let networks = [];
 let offer;
 
 // Never hand the negotiated capability to a peer from another interface.
-export const channelInterface = channel => sessions.get(channel)?.network?.name;
+export const channelInterface = (channel) => sessions.get(channel)?.network?.name;
 
 function publish(lan, server, type, id, name, fail) {
-  let unpublish, closed = false;
+  let unpublish,
+    closed = false;
   server.on('error', fail);
   server.maxConnections = 8;
   server.listen({ host: lan.address, port: 0 }, () => {
@@ -41,7 +42,8 @@ function finish(current, type) {
 }
 
 function receiveOffer(current, lan, socket) {
-  if (current !== offer || current.socket || !local(lan, socket.remoteAddress)) return socket.destroy();
+  if (current !== offer || current.socket || !local(lan, socket.remoteAddress))
+    return socket.destroy();
   current.socket = socket;
   socket.on('error', () => socket.destroy());
   socket.on('close', () => {
@@ -69,12 +71,18 @@ function receiveOffer(current, lan, socket) {
         current.close();
         current.request = randomId();
         current.keys = keys;
-        events.emit('offer', { session: current.session, type: 'request',
-          request: current.request, code: keys.code, name });
+        events.emit('offer', {
+          session: current.session,
+          type: 'request',
+          request: current.request,
+          code: keys.code,
+          name,
+        });
       }
       const receipt = socket.read(frameSize);
       if (!receipt) return;
-      if (!current.outcome || current.keys.open(receipt, 'receipt') !== 'received') throw new Error();
+      if (!current.outcome || current.keys.open(receipt, 'receipt') !== 'received')
+        throw new Error();
       finish(current, current.outcome);
     } catch {
       socket.destroy();
@@ -92,14 +100,20 @@ export function send(message) {
       return;
     }
     const registrations = [];
-    const current = offer = {
-      id: randomId(), session: channel, name,
-      close() { for (const close of registrations.splice(0)) close(); },
+    const current = (offer = {
+      id: randomId(),
+      session: channel,
+      name,
+      close() {
+        for (const close of registrations.splice(0)) close();
+      },
       expiry: setTimeout(() => finish(current, 'ended'), 120_000),
-    };
+    });
     for (const lan of networks) {
-      const listener = net.createServer(socket => receiveOffer(current, lan, socket));
-      registrations.push(publish(lan, listener, offers, current.id, name, () => finish(current, 'error')));
+      const listener = net.createServer((socket) => receiveOffer(current, lan, socket));
+      registrations.push(
+        publish(lan, listener, offers, current.id, name, () => finish(current, 'error')),
+      );
     }
     return;
   }
@@ -109,21 +123,31 @@ export function send(message) {
   const approved = op === 'approveNearby';
   offer.outcome = approved ? 'sent' : 'ended';
   offer.socket.write(offer.keys.seal(approved ? message.invitation : '', 'answer'));
-  offer.socket.setTimeout(8000, () => finish(offer, 'error'));
+  const current = offer;
+  current.socket.setTimeout(8000, () => finish(current, 'error'));
 }
 
 // TLS 1.2 PSK matches the mobile Nearby transport. No certificate fallback,
 // ticket resumption, project media or bearer credentials over discovery.
 const tlsOptions = {
-  minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers: 'PSK-AES128-GCM-SHA256',
+  minVersion: 'TLSv1.2',
+  maxVersion: 'TLSv1.2',
+  ciphers: 'PSK-AES128-GCM-SHA256',
   secureOptions: constants.SSL_OP_NO_TICKET,
   handshakeTimeout: 10_000,
 };
 
 function attach(session, lan, socket) {
   const { channel } = session;
-  if (sessions.get(channel) !== session || session.socket || !local(lan, socket.remoteAddress) ||
-      socket.isSessionReused() || socket.getCipher()?.name !== tlsOptions.ciphers) return socket.destroy();
+  if (
+    sessions.get(channel) !== session ||
+    !networks.includes(lan) ||
+    session.socket ||
+    !local(lan, socket.remoteAddress) ||
+    socket.isSessionReused() ||
+    socket.getCipher()?.name !== tlsOptions.ciphers
+  )
+    return socket.destroy();
   session.socket = socket;
   session.network = lan;
   socket.setKeepAlive(true, 15_000);
@@ -159,11 +183,14 @@ function attach(session, lan, socket) {
 function connect(session, lan) {
   const { channel, psk, listen } = session;
   if (listen) {
-    const server = tls.createServer({
-      ...tlsOptions,
-      pskCallback: (_, identity) => identity === channel ? psk : null,
-    }, socket => attach(session, lan, socket));
-    server.prependListener('connection', socket => {
+    const server = tls.createServer(
+      {
+        ...tlsOptions,
+        pskCallback: (_, identity) => (identity === channel ? psk : null),
+      },
+      (socket) => attach(session, lan, socket),
+    );
+    server.prependListener('connection', (socket) => {
       if (!local(lan, socket.remoteAddress) || session.socket) socket.destroy();
     });
     return publish(lan, server, links, channel, undefined, () => retry(session));
@@ -173,14 +200,21 @@ function connect(session, lan) {
   let pending;
   const stop = lan.dns.browse(channel, (host, port) => {
     if (session.socket || pending) return;
-    const socket = pending = tls.connect({
-      ...tlsOptions, host, port, localAddress: lan.address,
-      rejectUnauthorized: false, pskCallback: () => ({ identity: channel, psk }),
-    }, () => {
-      clearTimeout(timer);
-      pending = undefined;
-      attach(session, lan, socket);
-    });
+    const socket = (pending = tls.connect(
+      {
+        ...tlsOptions,
+        host,
+        port,
+        localAddress: lan.address,
+        rejectUnauthorized: false,
+        pskCallback: () => ({ identity: channel, psk }),
+      },
+      () => {
+        clearTimeout(timer);
+        pending = undefined;
+        attach(session, lan, socket);
+      },
+    ));
     const timer = setTimeout(() => socket.destroy(), 10_000);
     socket.on('error', () => socket.destroy());
     socket.on('close', () => {
@@ -188,7 +222,10 @@ function connect(session, lan) {
       if (pending === socket) pending = undefined;
     });
   });
-  return () => { pending?.destroy(); stop(); };
+  return () => {
+    pending?.destroy();
+    stop();
+  };
 }
 
 function retry(session) {
@@ -196,12 +233,13 @@ function retry(session) {
   session.retry = setTimeout(() => {
     session.retry = undefined;
     for (const close of session.routes) close();
-    session.routes = networks.map(lan => connect(session, lan));
+    session.routes = networks.map((lan) => connect(session, lan));
   }, 4000);
 }
 
 function disconnect(session) {
   clearTimeout(session.retry);
+  session.retry = undefined;
   for (const close of session.routes) close();
   const socket = session.socket;
   if (!socket) return;
@@ -222,7 +260,7 @@ export const deviceNearby = {
     this.stop(channel);
     const session = { channel, psk: Buffer.from(secret, 'hex'), listen };
     sessions.set(channel, session);
-    session.routes = networks.map(lan => connect(session, lan));
+    session.routes = networks.map((lan) => connect(session, lan));
   },
   stop(channel) {
     const session = sessions.get(channel);
@@ -246,11 +284,17 @@ export function setNetworks(next) {
   finish(offer, 'ended');
   for (const session of sessions.values()) disconnect(session);
   for (const lan of networks) lan.dns.close();
-  networks = next.map(network => ({ ...network, dns: discover(network, () => {
-    finish(offer, 'error');
-    refresh ??= setTimeout(() => setNetworks(next), 5000);
-  }) }));
-  for (const session of sessions.values()) session.routes = networks.map(lan => connect(session, lan));
+  networks = next.map((network) => {
+    const lan = { ...network };
+    lan.dns = discover(network, () => {
+      if (!networks.includes(lan)) return;
+      finish(offer, 'error');
+      refresh ??= setTimeout(() => setNetworks(next), 5000);
+    });
+    return lan;
+  });
+  for (const session of sessions.values())
+    session.routes = networks.map((lan) => connect(session, lan));
 }
 
 export function stop() {

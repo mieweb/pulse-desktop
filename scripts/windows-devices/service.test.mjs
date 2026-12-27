@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash, createPublicKey, diffieHellman, generateKeyPairSync, randomBytes } from 'node:crypto';
+import {
+  createHash,
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
+  randomBytes,
+} from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -8,7 +14,7 @@ import test from 'node:test';
 import { local } from './discovery.mjs';
 import { acceptOffer, deviceAgreement, offerKeys, frameSize } from './wire.mjs';
 
-test('the bundled service loads offline and refuses to replace an unreadable enrollment', t => {
+test('the bundled service loads offline and refuses to replace an unreadable enrollment', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'pulse-device-check-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const windows = process.platform === 'win32';
@@ -16,28 +22,35 @@ test('the bundled service loads offline and refuses to replace an unreadable enr
   const exe = windows ? join(dir, 'node.exe') : process.execPath;
   const key = [...randomBytes(32)];
   function states() {
-    const messages = [{ root, key, networks: [] }, { op: 'showDevice', name: 'My PC' }];
+    const messages = [
+      { root, key, networks: [] },
+      { op: 'showDevice', name: 'My PC' },
+    ];
     const result = spawnSync(exe, [join(dir, 'devices.cjs')], {
-      input: messages.map(message => JSON.stringify(message) + '\n').join(''),
+      input: messages.map((message) => JSON.stringify(message) + '\n').join(''),
       encoding: 'utf8',
       timeout: 8000,
     });
     assert.equal(result.status, 0, result.stderr);
     assert.ok(!result.stdout.includes(JSON.stringify(key)));
-    return result.stdout.trim().split('\n').map(row => JSON.parse(row).deviceState);
+    return result.stdout
+      .trim()
+      .split('\n')
+      .map((row) => JSON.parse(row).deviceState);
   }
   const output = states();
   assert.deepEqual(output[0], { phase: 'idle', devices: [], error: null });
-  assert.ok(output.some(s => s.phase === 'idle' && s.error));
+  assert.ok(output.some((s) => s.phase === 'idle' && s.error));
   const corrupt = randomBytes(128);
   writeFileSync(join(root, 'links.bin'), corrupt);
-  assert.ok(states().every(s => s.error && !s.devices.length));
+  assert.ok(states().every((s) => s.error && !s.devices.length));
   assert.deepEqual(readFileSync(join(root, 'links.bin')), corrupt);
 });
 
 test('subnet eligibility for discovery and TLS', () => {
   const lan = { address: '192.168.10.44', mask: '255.255.255.128' };
   assert.ok(local(lan, '192.168.10.100'));
+  assert.equal(local({ ...lan, mask: '255.0.0.0' }, '192.0.2.1'), false);
   for (const address of ['192.168.10.130', '127.0.0.1', '192.168.10', '::1', 'host.local'])
     assert.equal(local(lan, address), false);
 });
@@ -68,7 +81,10 @@ test('the two sides compare the same code and accept only the intended message t
   const host = offerSession.host;
   const localKeys = offerSession.verify(guest);
   const key = { kty: 'OKP', crv: 'X25519', x: host.toString('base64url') };
-  const secret = diffieHellman({ privateKey: pair.privateKey, publicKey: createPublicKey({ key, format: 'jwk' }) });
+  const secret = diffieHellman({
+    privateKey: pair.privateKey,
+    publicKey: createPublicKey({ key, format: 'jwk' }),
+  });
   const phoneKeys = offerKeys(secret, offer, owner, host, guest);
   assert.match(localKeys.code, /^\d{6}$/);
   assert.equal(phoneKeys.code, localKeys.code);

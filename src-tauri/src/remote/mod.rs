@@ -218,6 +218,10 @@ pub async fn open_linked(
         return Err("Finish the desktop recording first.".into());
     }
     let networks = server::networks()?;
+    #[cfg(windows)]
+    if !networks.iter().any(|n| Some(n.name.as_str()) == interface) {
+        return Err("The linked device’s network changed. Reconnect and try again.".into());
+    }
     let current = remote.session().ok();
     let network = linked_network(&networks, interface, current.as_ref().map(|s| &s.network))
         .cloned()

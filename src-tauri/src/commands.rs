@@ -669,9 +669,9 @@ fn windows_frame(region: screen_capture::CaptureRegion, scale: f64, origin: (i32
 
 #[test]
 fn windows_selector_scales_portrait_and_rejects_offscreen_input() {
-    let rect = || screen_capture::CaptureRegion { x: 12, y: 30, width: 257, height: 455 };
+    let rect = || screen_capture::CaptureRegion { x: 12, y: 30, width: 254, height: 450 };
     let frame = windows_frame(rect(), 1.5, (0, 0), (1920, 1080)).unwrap();
-    assert_eq!((frame.x, frame.y, frame.width, frame.height), (18, 45, 384, 683));
+    assert_eq!((frame.x, frame.y, frame.width, frame.height), (18, 45, 380, 675));
     assert!(windows_frame(rect(), 1.5, (1900, 0), (1920, 1080)).is_err());
     assert!(windows_frame(rect(), 1.5, (-100, 0), (1920, 1080)).is_err());
 }

@@ -5,12 +5,12 @@ import { setNetworks, stop } from './transport.mjs';
 
 let devices;
 const lines = createInterface({ input: process.stdin });
-lines.on('line', line => {
+lines.on('line', (line) => {
   const command = JSON.parse(line);
   if (!devices) {
     initialize(command.root, command.key);
     setNetworks(command.networks);
-    devices = startDevices(frame => process.stdout.write(JSON.stringify(frame) + '\n'));
+    devices = startDevices((frame) => process.stdout.write(JSON.stringify(frame) + '\n'));
   } else if (command.op === 'networks') {
     setNetworks(command.networks);
   } else {

@@ -1,14 +1,22 @@
 // Compatibility with NearbyOffers.swift and OfferWire.kt. Use the platform's
 // X25519, HKDF and authenticated AES-GCM implementations for these fixed frames.
 import {
-  createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey,
-  diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, timingSafeEqual,
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  diffieHellman,
+  generateKeyPairSync,
+  hkdfSync,
+  randomBytes,
+  timingSafeEqual,
 } from 'node:crypto';
 
 const hex32 = /^[a-f0-9]{64}$/;
 const hex16 = /^[a-f0-9]{32}$/;
 const utf8 = new TextDecoder('utf8', { fatal: true });
-const rawPublic = key => Buffer.from(key.export({ format: 'jwk' }).x, 'base64url');
+const rawPublic = (key) => Buffer.from(key.export({ format: 'jwk' }).x, 'base64url');
 function privateKey(seed) {
   if (!hex32.test(seed) || /^0+$/.test(seed)) throw new Error();
   // RFC 8410 PKCS#8 wrapper for a raw 32-byte X25519 secret.
@@ -28,13 +36,24 @@ export const deviceAgreement = {
     return rawPublic(createPublicKey(privateKey(seed))).toString('hex');
   },
   pair(seed, localId, remotePublic, remoteId) {
-    if (!hex16.test(localId) || !hex16.test(remoteId) || localId === remoteId ||
-        !hex32.test(remotePublic)) throw new Error();
+    if (
+      !hex16.test(localId) ||
+      !hex16.test(remoteId) ||
+      localId === remoteId ||
+      !hex32.test(remotePublic)
+    )
+      throw new Error();
     const mine = this.publicKey(seed);
     const remote = Buffer.from(remotePublic, 'hex');
     // Reject noncanonical public encodings, as the mobile clients do.
-    if (mine === remotePublic || Buffer.compare(Buffer.from(remote).reverse(),
-        Buffer.from('7f' + 'ff'.repeat(30) + 'ed', 'hex')) >= 0) throw new Error();
+    if (
+      mine === remotePublic ||
+      Buffer.compare(
+        Buffer.from(remote).reverse(),
+        Buffer.from('7f' + 'ff'.repeat(30) + 'ed', 'hex'),
+      ) >= 0
+    )
+      throw new Error();
     const secret = shared(privateKey(seed), remote);
     const context = [localId + mine, remoteId + remotePublic].sort().join('');
     return {
@@ -46,7 +65,12 @@ export const deviceAgreement = {
 
 export const frameSize = 209;
 export function offerKeys(secret, offer, owner, host, guest) {
-  const context = Buffer.concat([Buffer.from('pulse-device/v1/' + offer), host, guest, Buffer.from(owner)]);
+  const context = Buffer.concat([
+    Buffer.from('pulse-device/v1/' + offer),
+    host,
+    guest,
+    Buffer.from(owner),
+  ]);
   const key = derive(secret, context, 'encryption');
   const number = derive(secret, context, 'comparison').readUInt32BE();
   return {

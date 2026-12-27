@@ -1,7 +1,7 @@
 # Exercise NSIS on an ephemeral Windows runner only. Never replace a developer's installation.
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Only run on a disposable hosted Windows runner.' }
-$installers = @(Get-ChildItem 'target/release/bundle/nsis/*-setup.exe')
+$installers = @(Get-ChildItem 'target/windows-test/*-setup.exe')
 if ($installers.Count -ne 1) { throw 'Expected exactly one NSIS installer.' }
 $folder = Join-Path $env:RUNNER_TEMP ('pulse-install-' + [guid]::NewGuid())
 $installer = Start-Process $installers[0].FullName -ArgumentList "/S /D=$folder" -PassThru -Wait
