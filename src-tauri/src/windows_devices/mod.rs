@@ -5,16 +5,27 @@ pub(crate) mod storage;
 use crate::remote;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{process::Stdio, sync::Mutex, time::Duration};
+use std::{
+    fs::File,
+    process::Stdio,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 use tauri::{AppHandle, Manager};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, Command},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    process::Command,
     sync::mpsc,
 };
 
 const OFFLINE: &str = "My Devices stopped. Reopen Pulse Desktop to reconnect.";
-static SERVICE: Mutex<Option<mpsc::Sender<Action>>> = Mutex::new(None);
+struct Service {
+    commands: mpsc::Sender<Action>,
+    task: tauri::async_runtime::JoinHandle<()>,
+    // Keep the writer lease even if the helper exits before its last revocation is applied.
+    lease: Arc<OnceLock<File>>,
+}
+static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
 static LATEST: Mutex<Option<Snapshot>> = Mutex::new(None);
 
 pub fn physical_lan(index: u32) -> bool {
@@ -99,15 +110,17 @@ pub fn devices_action(action: Action) -> Result<(), String> {
         .unwrap()
         .as_ref()
         .ok_or(OFFLINE)?
+        .commands
         .try_send(action)
         .map_err(|_| "My Devices is busy. Try again.".into())
 }
 
 pub fn start(app: AppHandle) {
     let (tx, rx) = mpsc::channel(16);
-    SERVICE.lock().unwrap().replace(tx);
-    tauri::async_runtime::spawn(async move {
-        let result = serve(app, rx).await;
+    let lease = Arc::new(OnceLock::new());
+    let worker_lease = lease.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        let result = serve(app, rx, &worker_lease).await;
         remote::close_linked(None, false).await;
         if let Err(error) = result {
             LATEST.lock().unwrap().replace(Snapshot {
@@ -120,20 +133,50 @@ pub fn start(app: AppHandle) {
             });
         }
     });
+    SERVICE.lock().unwrap().replace(Service {
+        commands: tx,
+        task,
+        lease,
+    });
 }
 
-pub fn stop() {
-    // Closes the receiver after all previously enqueued permission changes.
-    SERVICE.lock().unwrap().take();
+pub async fn stop() {
+    let service = SERVICE.lock().unwrap().take();
+    let Some(Service {
+        commands,
+        mut task,
+        lease,
+    }) = service
+    else {
+        return;
+    };
+    // Stop accepting actions before EOF. The receiver still owns every action
+    // already acknowledged by devices_action, including a last-click unlink.
+    drop(commands);
+    let joined = tokio::time::timeout(Duration::from_secs(10), &mut task).await;
+    if !matches!(&joined, Ok(Ok(()))) {
+        log::warn!("My Devices did not shut down cleanly. Check device permissions on restart.");
+        if joined.is_err() {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), remote::close_linked(None, false)).await;
+    }
+    drop(lease);
 }
 
-async fn send(input: &mut ChildStdin, frame: Value) -> Result<(), String> {
+async fn send(input: &mut (impl AsyncWrite + Unpin), frame: Value) -> Result<(), String> {
     let mut bytes = frame.to_string().into_bytes();
     bytes.push(b'\n');
     input.write_all(&bytes).await.map_err(|_| OFFLINE.into())
 }
 
-async fn serve(app: AppHandle, mut commands: mpsc::Receiver<Action>) -> Result<(), String> {
+async fn serve(
+    app: AppHandle,
+    commands: mpsc::Receiver<Action>,
+    lease: &OnceLock<File>,
+) -> Result<(), String> {
     let resources = app
         .path()
         .resource_dir()
@@ -144,7 +187,8 @@ async fn serve(app: AppHandle, mut commands: mpsc::Receiver<Action>) -> Result<(
         .app_local_data_dir()
         .map_err(|_| OFFLINE)?
         .join("My Devices");
-    let (_lock, key) = storage::initialize(&root)?;
+    let (lock, key) = storage::initialize(&root)?;
+    lease.set(lock).map_err(|_| OFFLINE)?;
     let mut child = Command::new(resources.join("node.exe"))
         .arg(resources.join("devices.cjs"))
         .creation_flags(0x08000000) // CREATE_NO_WINDOW
@@ -156,46 +200,89 @@ async fn serve(app: AppHandle, mut commands: mpsc::Receiver<Action>) -> Result<(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "Unable to start My Devices. Check the Pulse Desktop installation.")?;
-    let mut input = child.stdin.take().unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut networks = remote::remote_networks().unwrap_or_default();
-    send(
-        &mut input,
-        json!({"root":root, "key":key, "networks":networks}),
+    let input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    let result = exchange(
+        input,
+        output,
+        commands,
+        json!({"root":root,"key":key}),
+        |control| handle_control(app.clone(), control),
     )
-    .await?;
+    .await;
+    if result.is_err() {
+        let _ = child.kill().await;
+        return result;
+    }
+    if child.wait().await.map_err(|_| OFFLINE)?.success() {
+        Ok(())
+    } else {
+        Err(OFFLINE.into())
+    }
+}
+
+async fn handle_control(app: AppHandle, control: Control) -> Option<Value> {
+    match control {
+        Control::Open {
+            link,
+            request,
+            interface,
+        } => {
+            let mut reply = json!({"op":"deviceRemoteReply", "link":link, "request":request});
+            match remote::open_linked(app, link, Some(&interface)).await {
+                Ok(grant) => reply["grant"] = json!(grant),
+                Err(error) => reply["error"] = error.into(),
+            }
+            return Some(reply);
+        }
+        Control::Close { link } => remote::close_linked(Some(link), false).await,
+        Control::Forget { link } => remote::close_linked(Some(link), true).await,
+    }
+    None
+}
+
+// Read and write concurrently even at shutdown. The helper can produce one or
+// more control frames per permission change, including after stdin is closed.
+async fn exchange<F: std::future::Future<Output = Option<Value>>>(
+    mut writer: impl AsyncWrite + Unpin,
+    reader: impl AsyncRead + Unpin,
+    mut commands: mpsc::Receiver<Action>,
+    mut init: Value,
+    mut control: impl FnMut(Control) -> F,
+) -> Result<(), String> {
+    let mut networks = remote::remote_networks().unwrap_or_default();
+    init["networks"] = json!(networks);
+    send(&mut writer, init).await?;
+    let mut input = Some(writer);
+    let mut output = BufReader::new(reader).lines();
     let mut refresh = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
             line = output.next_line() => {
-                let line = line.map_err(|_| OFFLINE)?.ok_or(OFFLINE)?;
+                let Some(line) = line.map_err(|_| OFFLINE)? else {
+                    return if input.is_none() { Ok(()) } else { Err(OFFLINE.into()) };
+                };
                 match serde_json::from_str::<Message>(&line).map_err(|_| OFFLINE)? {
                     Message::DeviceState(snapshot) => { LATEST.lock().unwrap().replace(snapshot); }
-                    Message::DeviceRemote(Control::Open { link, request, interface }) => {
-                        let mut reply = json!({"op":"deviceRemoteReply", "link":link, "request":request});
-                        match remote::open_linked(app.clone(), link, Some(&interface)).await {
-                            Ok(grant) => reply["grant"] = json!(grant),
-                            Err(error) => reply["error"] = error.into(),
+                    Message::DeviceRemote(Control::Open { .. }) if commands.is_closed() => continue,
+                    Message::DeviceRemote(event) => {
+                        if let Some(reply) = control(event).await {
+                            if !commands.is_closed() {
+                                send(input.as_mut().unwrap(), reply).await?;
+                            }
                         }
-                        send(&mut input, reply).await?;
                     }
-                    Message::DeviceRemote(Control::Close { link }) => remote::close_linked(Some(link), false).await,
-                    Message::DeviceRemote(Control::Forget { link }) => remote::close_linked(Some(link), true).await,
                 }
             }
-            action = commands.recv() => match action {
-                Some(action) => send(&mut input, json!(action)).await?,
-                None => {
-                    drop(input);
-                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                    return Ok(());
-                }
+            action = commands.recv(), if input.is_some() => match action {
+                Some(action) => send(input.as_mut().unwrap(), json!(action)).await?,
+                None => { input.take(); }
             },
-            _ = refresh.tick() => {
+            _ = refresh.tick(), if !commands.is_closed() => {
                 let current = remote::remote_networks().unwrap_or_default();
                 if current != networks {
                     networks = current;
-                    send(&mut input, json!({"op":"networks", "networks":networks})).await?;
+                    send(input.as_mut().unwrap(), json!({"op":"networks", "networks":networks})).await?;
                 }
             }
         }
@@ -205,6 +292,62 @@ async fn serve(app: AppHandle, mut commands: mpsc::Receiver<Action>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_flushes_actions_and_processes_final_revocations_without_granting_access() {
+        let (tx, rx) = mpsc::channel(2);
+        tx.try_send(Action::SetDeviceRemote {
+            id: "a".into(),
+            enabled: false,
+        })
+        .unwrap();
+        tx.try_send(Action::UnlinkDevice { id: "b".into() })
+            .unwrap();
+        drop(tx);
+        let (write, helper_read) = tokio::io::duplex(4096);
+        let (read, mut helper_write) = tokio::io::duplex(4096);
+        let mut seen = Vec::new();
+        let run = exchange(write, read, rx, json!({}), |control| {
+            match control {
+                Control::Open { .. } => panic!("must not grant access while quitting"),
+                Control::Close { link } => seen.push((link, false)),
+                Control::Forget { link } => seen.push((link, true)),
+            }
+            std::future::ready(None)
+        });
+        let simulate = async move {
+            let mut lines = BufReader::new(helper_read).lines();
+            assert!(lines.next_line().await.unwrap().is_some());
+            let mut received = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                received.push(serde_json::from_str::<Value>(&line).unwrap());
+            }
+            assert_eq!(
+                received,
+                vec![
+                    json!({"op":"setDeviceRemote","id":"a","enabled":false}),
+                    json!({"op":"unlinkDevice","id":"b"}),
+                ]
+            );
+            // Model slow final replies buffered by the helper until stdin closes.
+            for event in [
+                json!({"op":"open","link":"a","request":"r","interface":"Wi-Fi"}),
+                json!({"op":"close","link":"a"}),
+                json!({"op":"forget","link":"b"}),
+            ] {
+                send(&mut helper_write, json!({"deviceRemote":event}))
+                    .await
+                    .unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, _) = tokio::join!(run, simulate);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen, [("a".into(), false), ("b".into(), true)]);
+    }
 
     #[test]
     fn webview_cannot_reply_to_a_private_session() {

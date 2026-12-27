@@ -106,7 +106,17 @@ pub fn setup_global_shortcut(app: &AppHandle) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+// Get a checked Win32 result before either local capture or a remote preview
+// starts. Failure must leave the user able to open projects and revoke access.
+#[cfg(windows)]
+pub(crate) fn protect_recorder(app: &AppHandle) -> Result<(), String> {
+    let main = app.get_webview_window("main").ok_or("Recorder window unavailable.")?;
+    crate::frame::protect(&main)
+}
+
 fn press_shutter(app: &AppHandle, input: ShutterInput) -> Result<(), String> {
+    #[cfg(windows)]
+    protect_recorder(app)?;
     let pressed_at = Instant::now();
     let state = app.state::<AppState>();
     let released = {
@@ -771,8 +781,6 @@ pub async fn open_region_selector(
     let monitor = main.current_monitor().map_err(|e| e.to_string())?.ok_or("Display unavailable")?;
     let builder = WebviewWindowBuilder::new(&app, "region_selector", WebviewUrl::App(url.into()));
     let builder = builder.transparent(true);
-    #[cfg(windows)]
-    let builder = builder.content_protected(true);
     let window = builder
     .title("Select Capture Region")
     .resizable(false)
@@ -784,6 +792,11 @@ pub async fn open_region_selector(
     .focused(true)
     .build()
     .map_err(|e| format!("Failed to create region selector window: {}", e))?;
+    #[cfg(windows)]
+    if let Err(error) = crate::frame::protect(&window) {
+        let _ = window.destroy();
+        return Err(error);
+    }
     {
         if let Err(error) = crate::frame::selecting(&app, true) {
             let _ = window.destroy();

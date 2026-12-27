@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Sheet } from './Sheet';
+import { windowsStrings as text } from '../strings/windows';
 import './WindowsDevices.css';
 
 type Peer = { id: string; name: string; connected: boolean; allowRemote: boolean };
@@ -15,7 +16,7 @@ type Snapshot = {
 
 export default function WindowsDevices({ onClose }: { onClose: () => void }) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [name, setName] = useState('My PC');
+  const [name, setName] = useState(text.defaultName);
   const [error, setError] = useState('');
   const [removing, setRemoving] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -57,63 +58,63 @@ export default function WindowsDevices({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Sheet title="My Devices" onClose={close}>
-      {!snapshot && !error && <p role="status">Opening My Devices…</p>}
+    <Sheet title={text.title} onClose={close}>
+      {!snapshot && !error && <p role="status">{text.opening}</p>}
       {phase === 'idle' && (
         <form onSubmit={event => { event.preventDefault(); void act('showDevice', { name: name.trim() }); }}>
-          <label>PC name
+          <label>{text.pcName}
             <input data-initial-focus maxLength={60} value={name} onChange={event => setName(event.target.value)} />
           </label>
-          <p>Show this name for two minutes to nearby devices on this network.</p>
-          <button type="submit" className="primary-action" disabled={!name.trim() || busy}>Show this PC</button>
+          <p>{text.offerHint}</p>
+          <button type="submit" className="primary-action" disabled={!name.trim() || busy}>{text.offer}</button>
         </form>
       )}
       {(phase === 'offering' || phase === 'linking') && <>
         <p role="status">{phase === 'offering'
-          ? 'Visible for two minutes. In Pulse on your phone, choose + → Browse devices → Link device → Find device.'
-          : 'Waiting for confirmation on both devices…'}</p>
-        <button className="secondary-action" disabled={busy} onClick={() => act('cancelDevice')}>Cancel</button>
+          ? text.offering
+          : text.waiting}</p>
+        <button className="secondary-action" disabled={busy} onClick={() => act('cancelDevice')}>{text.cancel}</button>
       </>}
       {snapshot?.phase === 'request' && snapshot.code && (
         <section className="device-approval" aria-live="polite">
-          <strong>Link {snapshot.name}?</strong>
-          <p>Compare all six digits on both devices.</p>
-          <output aria-label={'Code ' + snapshot.code.split('').join(' ')}>{snapshot.code}</output>
-          <p>Only link devices you own. Linked devices can introduce one another and preview or record the selected frame with audio.</p>
+          <strong>{text.link(snapshot.name ?? '')}</strong>
+          <p>{text.compare}</p>
+          <output aria-label={text.code(snapshot.code)}>{snapshot.code}</output>
+          <p>{text.access}</p>
           <footer>
-            <button disabled={busy} onClick={() => act('cancelDevice')}>Decline</button>
-            <button className="primary-action" disabled={busy} onClick={() => act('confirmDevice', { request: snapshot.request })}>Codes match</button>
+            <button disabled={busy} onClick={() => act('cancelDevice')}>{text.decline}</button>
+            <button className="primary-action" disabled={busy} onClick={() => act('confirmDevice', { request: snapshot.request })}>{text.confirm}</button>
           </footer>
         </section>
       )}
       {(error || snapshot?.error) && <p role="alert">{error || snapshot?.error}</p>}
       {snapshot && phase !== 'offline' && <>
-        <strong>Linked devices</strong>
-        {!snapshot.devices.length && <p>No linked devices yet</p>}
+        <strong>{text.devices}</strong>
+        {!snapshot.devices.length && <p>{text.empty}</p>}
         {snapshot.devices.map(peer => (
           <section className="device-peer" key={peer.id}>
             <strong>{peer.name}</strong>
             {removing === peer.id ? <>
-              <p>Unlink this device and stop its remote access? Your saved recordings stay on this PC.</p>
+              <p>{text.confirmUnlink}</p>
               <footer>
-                <button disabled={busy} onClick={() => setRemoving(undefined)}>Cancel</button>
-                <button className="primary-action" disabled={busy} onClick={() => act('unlinkDevice', { id: peer.id })}>Unlink</button>
+                <button disabled={busy} onClick={() => setRemoving(undefined)}>{text.cancel}</button>
+                <button className="primary-action" disabled={busy} onClick={() => act('unlinkDevice', { id: peer.id })}>{text.unlink}</button>
               </footer>
             </> : <>
-              <p>{peer.connected ? 'Connected' : 'Offline'}</p>
+              <p>{peer.connected ? text.connected : text.offline}</p>
               <footer>
                 <label className="check-row">
-                  <input type="checkbox" aria-label={'Remote recording for ' + peer.name}
+                  <input type="checkbox" aria-label={text.remoteLabel(peer.name)}
                     checked={peer.allowRemote} disabled={busy}
                     onChange={e => act('setDeviceRemote', { id: peer.id, enabled: e.target.checked })} />
-                  Remote recording
+                  {text.remote}
                 </label>
-                <button aria-label={'Unlink ' + peer.name} onClick={() => setRemoving(peer.id)}>Unlink…</button>
+                <button aria-label={text.unlinkLabel(peer.name)} onClick={() => setRemoving(peer.id)}>{text.showUnlink}</button>
               </footer>
             </>}
           </section>
         ))}
-        <p>Choose a 9:16 frame on the PC. On your phone, open a project and choose + → Mac display. The phone uses that label for Windows too.</p>
+        <p>{text.instructions}</p>
       </>}
     </Sheet>
   );

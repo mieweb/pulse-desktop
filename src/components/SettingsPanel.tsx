@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ChevronDown, Crop, Maximize, Mic, MicOff, Monitor, RectangleHorizontal, RectangleVertical, Volume2, VolumeX } from 'lucide-react';
 import type { AppSettings, AspectRatio, AudioDevice, RecordingStatus } from '../types';
+import { windowsStrings } from '../strings/windows';
 import { canCapture, isMac, isWindows, type Capture } from '../hooks/useCapture';
 import { ScreenRecordingAccess } from './ScreenRecordingAccess';
 import { Sheet } from './Sheet';
@@ -111,7 +112,7 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
           </div>
           {canCapture && <p>Drag the border or grip to pan. The frame is blue when ready and red while
             recording. Its size stays fixed during a take.</p>}
-          {isWindows && <p>Capture uses the primary display. Press Ctrl+Alt and an arrow key in Pulse to pan.</p>}
+          {isWindows && <p>{windowsStrings.pan}</p>}
           {!remoteActive && <button className="secondary-action" disabled={!frame || busy || locked}
             onClick={() => act(async () => {
               await invoke('clear_capture_region');

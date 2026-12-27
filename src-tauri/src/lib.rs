@@ -99,12 +99,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             shared::start(app.handle().clone());
             #[cfg(windows)]
-            {
-                if let Some(window) = app.get_webview_window("main") {
-                    window.set_content_protected(true)?;
-                }
-                windows_devices::start(app.handle().clone());
-            }
+            windows_devices::start(app.handle().clone());
             
             // Initialize output folder and create default project
             let app_handle = app.handle().clone();
@@ -185,7 +180,7 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 shared::stop();
                 #[cfg(windows)]
-                windows_devices::stop();
+                tauri::async_runtime::block_on(windows_devices::stop());
                 tauri::async_runtime::block_on(remote::remote_close());
             }
         });

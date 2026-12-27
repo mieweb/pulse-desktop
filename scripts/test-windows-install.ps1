@@ -10,8 +10,16 @@ foreach ($name in 'pulse-desktop.exe', 'windows-devices/node.exe', 'windows-devi
     $path = Join-Path $folder $name
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing installed file $name" }
 }
-& "$folder/windows-devices/node.exe" --check "$folder/windows-devices/devices.cjs"
-if ($LASTEXITCODE -ne 0) { throw 'Installed device service failed its syntax check.' }
+# Drive the actual installed helper over its private pipe using an empty test profile.
+$profileDir = Join-Path $env:RUNNER_TEMP ('pulse-device-check-' + [guid]::NewGuid())
+New-Item -Path $profileDir -ItemType Directory | Out-Null
+$request = @{ root = $profileDir; key = @(0..31); networks = @() } | ConvertTo-Json -Compress
+$reply = @($request | & "$folder/windows-devices/node.exe" "$folder/windows-devices/devices.cjs")
+if ($LASTEXITCODE -ne 0 -or !$reply.Count) { throw 'Installed device service failed to start.' }
+$state = ($reply[0] | ConvertFrom-Json).deviceState
+if ($state.phase -ne 'idle' -or $state.error -or $state.devices.Count) {
+    throw 'Installed device service could not open a fresh profile.'
+}
 $process = Start-Process "$folder/pulse-desktop.exe" -PassThru
 try {
     for ($i = 0; $i -lt 30; $i++) {
@@ -21,6 +29,11 @@ try {
         Start-Sleep -Seconds 1
     }
     if ($process.MainWindowHandle -eq 0) { throw 'Pulse never opened its window.' }
+    Start-Sleep -Seconds 3
+    $helper = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($process.Id) AND Name='node.exe'"
+    if ($helper.ExecutablePath -ne "$folder\windows-devices\node.exe") {
+        throw 'Pulse did not keep the bundled My Devices helper running.'
+    }
 } finally {
     if (!$process.HasExited) { Stop-Process -Id $process.Id }
 }

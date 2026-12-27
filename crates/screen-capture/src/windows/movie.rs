@@ -214,64 +214,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synthetic_take_contains_decodable_h264_and_aac() -> Result<()> {
-        let _com = super::super::Apartment::open().unwrap();
-        let _mf = Foundation::start()?;
+    fn synthetic_take_contains_decodable_h264_and_aac() {
+        let _com = super::super::Apartment::open().expect("Initialize COM");
+        let _mf = Foundation::start().expect("Initialize Media Foundation");
         let path = std::env::temp_dir().join(format!("Pulse test-影片-{}.mp4", std::process::id()));
         let config = RecordingConfig {
             output_path: path.clone(),
             capture_microphone: true,
             ..Default::default()
         };
-        let writer = Writer::new(&config, 320, 180)?;
+        let writer =
+            Writer::new(&config, 320, 180).expect("Create MP4 writer and H.264/AAC encoders");
         let mut image = vec![0; 320 * 180 * 4];
         let sound = vec![0; (RATE * BLOCK / config.fps) as usize];
         for frame in 0..15 {
             image.fill(15 * frame);
-            writer.video(
-                &image,
-                Duration::from_secs_f64(frame as f64 / 30.),
-                Duration::from_secs_f64((frame + 1) as f64 / 30.),
-            )?;
-            writer.audio(&sound, frame as u64 * 1600)?;
+            writer
+                .video(
+                    &image,
+                    Duration::from_secs_f64(frame as f64 / 30.),
+                    Duration::from_secs_f64((frame + 1) as f64 / 30.),
+                )
+                .expect("Encode RGB frame as H.264");
+            writer
+                .audio(&sound, frame as u64 * 1600)
+                .expect("Encode PCM as AAC");
         }
         assert!(!path.exists());
-        writer.finish()?;
+        writer.finish().expect("Finalize and publish the MP4");
         let _cleanup = Stage(path.clone());
         unsafe {
-            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_path()), None)?;
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_path()), None)
+                .expect("Reopen the encoded MP4");
             let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
             let audio = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
-            let format = reader.GetNativeMediaType(video, 0)?;
-            assert_eq!(format.GetGUID(&MF_MT_SUBTYPE)?, MFVideoFormat_H264);
-            assert_eq!(format.GetUINT64(&MF_MT_FRAME_SIZE)?, packed(320, 180));
+            let format = reader
+                .GetNativeMediaType(video, 0)
+                .expect("Find video stream");
+            assert_eq!(
+                format.GetGUID(&MF_MT_SUBTYPE).expect("Read video subtype"),
+                MFVideoFormat_H264
+            );
+            assert_eq!(
+                format
+                    .GetUINT64(&MF_MT_FRAME_SIZE)
+                    .expect("Read video dimensions"),
+                packed(320, 180)
+            );
             assert_eq!(
                 reader
-                    .GetNativeMediaType(audio, 0)?
-                    .GetGUID(&MF_MT_SUBTYPE)?,
+                    .GetNativeMediaType(audio, 0)
+                    .expect("Find audio stream")
+                    .GetGUID(&MF_MT_SUBTYPE)
+                    .expect("Read audio subtype"),
                 MFAudioFormat_AAC
             );
-            for (stream, major, subtype) in [
-                (video, MFMediaType_Video, MFVideoFormat_NV12),
-                (audio, MFMediaType_Audio, MFAudioFormat_PCM),
+            for (stream, major, subtype, name) in [
+                (video, MFMediaType_Video, MFVideoFormat_NV12, "H.264 video"),
+                (audio, MFMediaType_Audio, MFAudioFormat_PCM, "AAC audio"),
             ] {
-                let decoded = MFCreateMediaType()?;
-                decoded.SetGUID(&MF_MT_MAJOR_TYPE, &major)?;
-                decoded.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-                reader.SetCurrentMediaType(stream, None, &decoded)?;
-                // A decoder can signal a format change before its first sample.
+                let decoded = MFCreateMediaType().expect("Create decoder output format");
+                decoded
+                    .SetGUID(&MF_MT_MAJOR_TYPE, &major)
+                    .expect("Set decoder major type");
+                decoded
+                    .SetGUID(&MF_MT_SUBTYPE, &subtype)
+                    .expect("Set decoder subtype");
+                reader
+                    .SetCurrentMediaType(stream, None, &decoded)
+                    .unwrap_or_else(|err| panic!("Configure {name} decoder: {err}"));
+                // Synchronous ReadSample requires both flags and sample outputs.
+                // A format change may arrive before the first decoded sample.
                 let mut decoded_sample = false;
                 for _ in 0..8 {
                     let mut sample = None;
-                    reader.ReadSample(stream, 0, None, None, None, Some(&mut sample))?;
+                    let mut flags = 0;
+                    reader
+                        .ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample))
+                        .unwrap_or_else(|err| panic!("Decode {name} sample: {err}"));
+                    assert_eq!(
+                        flags & MF_SOURCE_READERF_ERROR.0 as u32,
+                        0,
+                        "{name} decoder error"
+                    );
                     if let Some(sample) = sample {
-                        decoded_sample = sample.GetTotalLength()? > 0;
+                        decoded_sample =
+                            sample.GetTotalLength().expect("Measure decoded sample") > 0;
+                        break;
+                    }
+                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                         break;
                     }
                 }
-                assert!(decoded_sample);
+                assert!(decoded_sample, "No decoded {name} sample");
             }
         }
-        Ok(())
     }
 }

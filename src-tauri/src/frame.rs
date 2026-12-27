@@ -16,6 +16,14 @@ mod windows;
 use windows::{pulse_frame_hide, pulse_frame_show};
 
 #[cfg(target_os = "windows")]
+pub fn protect(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let hwnd = window.hwnd().map_err(|_| "The Pulse window is unavailable.")?;
+    windows::exclude_from_capture(hwnd).map_err(|error| {
+        format!("Windows could not exclude Pulse from screen capture. Check your desktop session and try again. {error}")
+    })
+}
+
+#[cfg(target_os = "windows")]
 #[tauri::command]
 pub fn pan_capture_frame(app: AppHandle, direction: String) -> Result<(), String> {
     let step = match direction.as_str() {

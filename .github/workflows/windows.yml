@@ -7,6 +7,16 @@ permissions:
   contents: read
 
 jobs:
+  media:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Encode and decode H.264 and AAC and check JPEG previews
+        run: cargo test --locked -p screen-capture
+
   windows:
     runs-on: windows-2025
     timeout-minutes: 55
@@ -48,8 +58,8 @@ jobs:
           node scripts/windows-devices/build.mjs pulse
           node --test scripts/windows-devices/service.test.mjs
           npm run build
-      - name: Exercise Media Foundation, frame geometry and device storage
-        run: cargo test --locked --release --workspace --no-fail-fast
+      - name: Exercise recording state, frame geometry and device storage
+        run: cargo test --locked --release -p pulse-desktop
       - name: Build the NSIS test installer
         run: ./scripts/build-windows.ps1 -TestBuild
       - name: Check installed app and device service in isolation

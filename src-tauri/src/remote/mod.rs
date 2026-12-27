@@ -212,6 +212,8 @@ pub async fn open_linked(
     link: String,
     interface: Option<&str>,
 ) -> Result<RemoteGrant, String> {
+    #[cfg(windows)]
+    crate::commands::protect_recorder(&app)?;
     let store = trust::Store::linked(&link)?;
     let mut remote = REMOTE.lock().await;
     if crate::commands::local_recording() {

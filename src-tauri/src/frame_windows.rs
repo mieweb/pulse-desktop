@@ -89,6 +89,25 @@ fn bounds() -> (i32, i32) {
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
 }
 
+pub(super) fn exclude_from_capture(hwnd: HWND) -> Result<()> {
+    unsafe {
+        // Tauri's content_protected setter does not surface errors from Win32.
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
+        // Readback can be unsupported on a non-layered WebView. When Windows
+        // does return a value, do not accept WDA_MONITOR's black rectangle.
+        let mut affinity = 0;
+        if GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok()
+            && affinity != WDA_EXCLUDEFROMCAPTURE.0
+        {
+            return Err(Error::new(
+                E_FAIL,
+                "Capture exclusion requires Windows 10 version 2004 or later.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 unsafe fn create() -> Result<HWND> {
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
     let class = w!("PulseCaptureBorder");
@@ -116,7 +135,7 @@ unsafe fn create() -> Result<HWND> {
         Some(instance),
         None,
     )?;
-    if let Err(err) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+    if let Err(err) = exclude_from_capture(hwnd) {
         let _ = DestroyWindow(hwnd);
         return Err(err);
     }

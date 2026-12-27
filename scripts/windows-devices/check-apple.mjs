@@ -34,7 +34,9 @@ function endpoint(exe, ...args) {
   const child = spawn(exe, args, { stdio: ['pipe', 'pipe', 'inherit'] });
   const exit = once(child, 'exit');
   const messages = [];
-  createInterface({ input: child.stdout }).on('line', (line) => messages.push(JSON.parse(line)));
+  const output = createInterface({ input: child.stdout });
+  const drained = once(output, 'close');
+  output.on('line', (line) => messages.push(JSON.parse(line)));
   const peer = {
     send: (op, fields) => child.stdin.write(JSON.stringify({ op, ...fields }) + '\n'),
     async get(label, match) {
@@ -52,6 +54,8 @@ function endpoint(exe, ...args) {
       const [status] = await exit;
       clearTimeout(timer);
       assert.equal(status, 0);
+      await drained;
+      return messages;
     },
   };
   running.add(peer);
@@ -191,11 +195,14 @@ try {
   pc.send('networks', { networks });
   assert.equal(await confirm(guest, true), host);
   pc.send('unlinkDevice', { id: guest.id });
-  await pc.get(
-    'unlink',
-    (f) => f.deviceRemote?.op === 'forget' && f.deviceRemote.link === guest.channel,
+  // Exit immediately after submitting an unlink. The final revocation must
+  // still reach the host, and the link must stay gone after restarting.
+  const finalMessages = await pc.close();
+  assert.ok(
+    finalMessages.some(
+      (f) => f.deviceRemote?.op === 'forget' && f.deviceRemote.link === guest.channel,
+    ),
   );
-  await pc.close();
   pc = desktop();
   const { deviceState } = await pc.get('empty library', (f) => f.deviceState);
   assert.deepEqual(deviceState, { phase: 'idle', devices: [], error: null });
