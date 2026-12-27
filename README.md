@@ -242,6 +242,29 @@ with Command. Undo with `Cmd+Z` and redo with `Cmd+Shift+Z`. History belongs to 
 and resets when the timeline reloads. The Mac still stores local media and `timeline.json`. It does
 not yet open or synchronize the phone's editable `.pulse` document.
 
+## Check for desktop updates
+
+Choose the download icon beside **Pulse** to check [GitHub Releases](https://github.com/mieweb/pulse-desktop/releases).
+Select **Release notes** to review changes or **Download update** to open the matching installer
+in your browser. Finish any recording and quit Pulse before you install. On Mac, open the disk
+image and drag Pulse Desktop to Applications. On Windows, run the setup program.
+
+**Check automatically** is off by default. Turn it on to check at launch and once a day while
+the app is open. A red dot on the download icon indicates a new version. Pulse saves the preference
+on this computer. Each check requests public release details from GitHub, which receives your IP
+address and normal browser headers. Pulse compares versions locally. The request carries no clips,
+project names, device IDs or GitHub credentials. Installation always requires your action.
+
+Pulse checks the 100 most recent releases for a newer version with an uploaded installer for
+the app’s build target. Stable builds skip prereleases. Beta and release candidate builds also
+offer newer previews. If the build target is unknown, use **View releases** to choose manually.
+
+Run `node --test scripts/updates.test.mjs` with Node 24 to check version ordering, target matching
+and download URLs. [Before](docs/updates/before.png), [notification](docs/updates/badge.png),
+[Apple silicon](docs/updates/mac.png) and [Windows x64](docs/updates/windows.png) show the
+production frontend with fixture data in WebKit and Chromium. Native installer execution and
+assistive technology checks remain separate release tests.
+
 ## App artwork
 
 The macOS icon in `src-tauri/icons/icon.icns` uses the iPhone app's `assets/expo.icon` layers,

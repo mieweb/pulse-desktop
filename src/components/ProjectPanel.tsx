@@ -2,6 +2,7 @@ import { ArrowUpRight, MonitorSmartphone, Moon, Plus, RefreshCw, Sun, UsersRound
 import type { Project } from '../types';
 import { formatDuration } from '../formatDuration';
 import { ClipThumbnail } from './ClipThumbnail';
+import { SoftwareUpdates } from './SoftwareUpdates';
 import './ProjectPanel.css';
 
 interface ProjectPanelProps {
@@ -25,12 +26,13 @@ export function ProjectPanel({ projects, currentProject, loading, locked, dark,
   const themeLabel = dark ? 'Switch to light mode' : 'Switch to dark mode';
   return (
     <aside className="library">
-      <header>
+      <div className="library-heading">
         <h1>Pulse</h1>
+        <SoftwareUpdates locked={locked} />
         <button className="circle" title={themeLabel} aria-label={themeLabel} onClick={onToggleTheme}>
           {dark ? <Sun size={17} /> : <Moon size={17} />}
         </button>
-      </header>
+      </div>
       {onOpenDevices && (
         <button type="button" className="shared-pulses" onClick={onOpenDevices}
           title="Link a phone or tablet and manage remote recording">

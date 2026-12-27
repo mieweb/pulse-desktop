@@ -1,0 +1,22 @@
+.updates-button {
+  position: relative;
+  margin-inline-start: auto;
+  margin-inline-end: 8px;
+}
+.update-badge {
+  position: absolute;
+  inset-block-start: -1px;
+  inset-inline-end: -1px;
+  width: 12px;
+  height: 12px;
+  background: var(--accent);
+  border: 2px solid var(--sidebar);
+  border-radius: 50%;
+}
+.update-summary { display: flex; align-items: center; gap: 13px; overflow-wrap: anywhere; }
+.update-summary img { border-radius: 11px; }
+.update-summary strong { font-weight: 650; }
+.sheet .update-summary p { margin-top: 3px; }
+.update-preference { border-top: 1px solid var(--separator); padding-top: 16px; }
+.sheet .update-preference p { margin: 5px 0 0; margin-inline-start: 26px; font-size: 13px; }
+.sheet .update-actions { flex-wrap: wrap; justify-content: space-between; }

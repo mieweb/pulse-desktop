@@ -5,8 +5,8 @@
   background: var(--sidebar);
   border-right: 1px solid var(--separator);
 }
-.library header, .library-tools { display: flex; align-items: center; justify-content: space-between; }
-.library header { padding: 0 21px; min-height: 76px; }
+.library-heading, .library-tools { display: flex; align-items: center; justify-content: space-between; }
+.library-heading { padding: 0 21px; min-height: 76px; }
 .library h1 { font-size: 31px; font-weight: 720; letter-spacing: -1px; }
 .shared-pulses {
   margin: 0 12px 14px;

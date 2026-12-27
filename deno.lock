@@ -794,10 +794,12 @@
         "npm:@tauri-apps/plugin-opener@2",
         "npm:@types/react-dom@^19.1.6",
         "npm:@types/react@^19.1.8",
+        "npm:@types/semver@^7.8.0",
         "npm:@vitejs/plugin-react@^4.6.0",
         "npm:lucide-react@^1.92.0",
         "npm:react-dom@^19.1.0",
         "npm:react@^19.1.0",
+        "npm:semver@^7.8.6",
         "npm:typescript@~5.8.3",
         "npm:vite@^7.0.4"
       ]
