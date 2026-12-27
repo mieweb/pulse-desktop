@@ -7,9 +7,9 @@ export const releasesPage = `https://github.com/${repository}/releases`;
 
 // Use the packaged target. The webview can report MacIntel even on Apple silicon.
 export function installerFor(platform: string, arch: string) {
-  if (platform === 'darwin' && arch === 'aarch64') return { name: 'Apple silicon', suffix: 'mac-arm64.dmg' };
-  if (platform === 'darwin' && arch === 'x86_64') return { name: 'Intel Mac', suffix: 'mac-x64.dmg' };
-  if (platform === 'windows' && arch === 'x86_64') return { name: 'Windows x64', suffix: 'windows-x64-setup.exe' };
+  if (platform === 'darwin' && arch === 'aarch64') return { platform: 'appleSilicon' as const, suffix: 'mac-arm64.dmg' };
+  if (platform === 'darwin' && arch === 'x86_64') return { platform: 'intelMac' as const, suffix: 'mac-x64.dmg' };
+  if (platform === 'windows' && arch === 'x86_64') return { platform: 'windowsX64' as const, suffix: 'windows-x64-setup.exe' };
   return null;
 }
 

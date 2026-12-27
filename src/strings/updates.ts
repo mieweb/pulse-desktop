@@ -1,0 +1,28 @@
+export const updateStrings = {
+  title: 'Software updates',
+  check: 'Check for updates',
+  availableLabel: (version: string) => `Pulse Desktop ${version} available`,
+  available: (version: string) => `Version ${version} is available`,
+  installed: (version: string, platform?: string) =>
+    platform ? `Pulse Desktop ${version} · ${platform}` : `Pulse Desktop ${version}`,
+  platforms: {
+    appleSilicon: 'Apple silicon',
+    intelMac: 'Intel Mac',
+    windowsX64: 'Windows x64',
+  },
+  unsupported: 'Check releases on GitHub',
+  checking: 'Checking GitHub…',
+  checkFailed: 'Couldn’t check for updates',
+  current: 'No newer version found',
+  installMac: 'Open the disk image from GitHub. Quit Pulse and drag Pulse Desktop into Applications.',
+  installWindows: 'Download from GitHub in your browser. When you’re ready, quit Pulse and run the installer.',
+  refreshFailed: 'Couldn’t refresh. Showing the last update Pulse found.',
+  retryLater: 'Try again later or view releases on GitHub.',
+  automatic: 'Check automatically',
+  privacy: 'Check GitHub at launch and once a day. Pulse never sends your clips or project names during checks.',
+  browserError: (address: string) => `Couldn’t open your browser. Visit ${address}.`,
+  notes: 'Release notes',
+  releases: 'View releases',
+  download: 'Download update',
+  retry: 'Check again',
+};
