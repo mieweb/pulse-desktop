@@ -54,5 +54,6 @@ if (!$TestBuild) {
 }
 Copy-Item -LiteralPath $installers[0].FullName -Destination $output
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $output).Hash.ToLowerInvariant()
-"$hash  $filename" | Set-Content -Encoding ascii "$output.sha256"
+# A Unix newline also lets macOS shasum verify a download without renaming the file.
+[IO.File]::WriteAllText("$output.sha256", "$hash  $filename`n", [Text.Encoding]::ASCII)
 Write-Host "Verified installer output at $output"

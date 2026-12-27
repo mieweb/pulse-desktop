@@ -104,7 +104,8 @@ function Workspace() {
     if (!isWindows || !capture.frame || sheet) return;
     const pan = (event: KeyboardEvent) => {
       if (!event.ctrlKey || !event.altKey || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
-      if ((event.target as HTMLElement)?.closest('input, textarea, select, [contenteditable], [role="dialog"]')) return;
+      if (event.defaultPrevented || !(event.target instanceof Element)) return;
+      if (event.target.closest('input, textarea, select, [contenteditable], dialog, [role="dialog"]')) return;
       event.preventDefault();
       void invoke('pan_capture_frame', { direction: event.key }).catch(err => recording.setError(String(err)));
     };
