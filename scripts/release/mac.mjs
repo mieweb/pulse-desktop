@@ -43,7 +43,7 @@ function verify(bundle) {
     'Resources/commit',
     'Resources/nearby',
   ]) {
-    run('lipo', '-verify_arch', arch, join(contents, binary));
+    run('lipo', join(contents, binary), '-verify_arch', arch);
   }
   run('codesign', '--verify', '--strict', '--deep', bundle);
 }
