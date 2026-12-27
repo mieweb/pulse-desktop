@@ -20,6 +20,23 @@
 .shutter-wrap { display: grid; justify-items: center; align-items: center; gap: 9px; width: 162px; }
 .shutter-wrap > span { font-size: 12px; line-height: 18px; color: var(--secondary); font-weight: 500; white-space: nowrap; }
 .shutter-wrap kbd { font: inherit; margin-left: 3px; letter-spacing: 1px; }
+.hands-free-start {
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: 18px;
+  background: var(--fill);
+  font-size: 12px;
+  font-weight: 570;
+}
+.hands-free-stop {
+  flex-direction: column;
+  gap: 9px;
+  border-radius: 18px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 30px;
+}
+.hands-free-stop .shutter { display: grid; place-items: center; }
 .shutter, .remote-shutter {
   width: 76px;
   height: 76px;

@@ -1,8 +1,10 @@
-//! Local-only, explicitly paired shutter for the Mac's selected portrait region.
+//! Local shutter for the Mac's selected portrait region. A confirmed personal
+//! link or a separately approved QR pairing can hold the controller lease.
 mod bonjour;
 mod server;
 mod trust;
 
+use crate::frame::{self, TakeFrame};
 use crate::state::{AppState, SelectedFrame};
 use screen_capture::{AudioSource, Recorder, RecordingConfig};
 use server::{Capture, Network, Session, Start, Status, Take};
@@ -26,7 +28,8 @@ impl Listener {
 
     async fn status(&mut self) -> Status {
         let mut status = self.session.status().await;
-        if matches!(status.phase, "waiting" | "paired" | "recording")
+        if !status.linked
+            && matches!(status.phase, "waiting" | "paired" | "recording")
             && self.advertisement.is_none()
         {
             let s = &self.session;
@@ -54,6 +57,50 @@ enum Remote {
 static REMOTE: Mutex<Remote> = Mutex::const_new(Remote::Check);
 
 impl Remote {
+    fn link(&self) -> Option<&str> {
+        match self {
+            Self::Live(listener) => listener.session.link.as_deref(),
+            _ => None,
+        }
+    }
+
+    async fn close_linked(&mut self, target: Option<&str>) {
+        if self
+            .link()
+            .is_some_and(|id| target.is_none_or(|requested| requested == id))
+        {
+            self.stop().await;
+        }
+    }
+
+    async fn grant(
+        &mut self,
+        network: Network,
+        capture: Capture,
+        store: trust::Store,
+    ) -> Result<RemoteGrant, String> {
+        let link = store
+            .link
+            .as_deref()
+            .ok_or("A personal device link is required.")?;
+        if let Ok(session) = self.session() {
+            session.yield_to(link).await?;
+        }
+        // Never overwrite the saved QR pairing or resume a personal link based on
+        // saved credentials alone. The next status poll restores an idle QR listener
+        // if this request fails or the linked listener is released.
+        *self = Remote::Check;
+        let (session, token) = server::linked(network, capture, store).await?;
+        let grant = RemoteGrant {
+            host: session.network.address,
+            port: session.port,
+            pin: session.pin.clone(),
+            token,
+        };
+        *self = Remote::Live(Listener::new(session));
+        Ok(grant)
+    }
+
     fn session(&self) -> Result<Arc<Session>, String> {
         match self {
             Self::Live(l) if !l.session.closed() => Ok(l.session.clone()),
@@ -74,9 +121,19 @@ pub fn active() -> bool {
         .map_or(true, |remote| remote.session().is_ok_and(|s| s.busy()))
 }
 
+// Reading a completed clip does not contend with pairing or a live preview.
+pub async fn recording() -> bool {
+    let session = REMOTE.lock().await.session();
+    match session {
+        Ok(session) => session.status().await.phase == "recording",
+        Err(_) => false,
+    }
+}
+
 fn dormant(phase: &'static str, message: Option<String>) -> Status {
     Status {
         phase,
+        linked: false,
         qr: None,
         peer: None,
         previewing: false,
@@ -114,8 +171,67 @@ async fn restore(app: AppHandle) -> Result<Remote, String> {
     )))
 }
 
+// Only pass this reply back through the authenticated device channel. Neither
+// the webview nor Bonjour needs the personal device's recording credentials.
+#[derive(serde::Serialize)]
+pub struct RemoteGrant {
+    host: Ipv4Addr,
+    port: u16,
+    pin: String,
+    token: String,
+}
+
+fn linked_network<'a>(
+    networks: &'a [Network],
+    interface: Option<&str>,
+    current: Option<&Network>,
+) -> Option<&'a Network> {
+    // The local Nearby path is a hint, never permission to bind a new interface.
+    networks
+        .iter()
+        .find(|n| Some(n.name.as_str()) == interface)
+        .or_else(|| networks.iter().find(|n| Some(*n) == current))
+        .or_else(|| networks.first())
+}
+
+pub async fn open_linked(
+    app: AppHandle,
+    link: String,
+    interface: Option<&str>,
+) -> Result<RemoteGrant, String> {
+    let store = trust::Store::linked(&link)?;
+    let mut remote = REMOTE.lock().await;
+    if crate::commands::local_recording() {
+        return Err("Finish the desktop recording first.".into());
+    }
+    let networks = server::networks()?;
+    let current = remote.session().ok();
+    let network = linked_network(&networks, interface, current.as_ref().map(|s| &s.network))
+        .cloned()
+        .ok_or("Connect the Mac to a local Wi-Fi or Ethernet network.")?;
+    remote.grant(network, capture(app), store).await
+}
+
+pub async fn close_linked(link: Option<String>, forget: bool) {
+    let mut remote = REMOTE.lock().await;
+    remote.close_linked(link.as_deref()).await;
+    // Losing the service or a network connection must preserve any pending
+    // transfer. Only a specific unlink removes that peer's Keychain item.
+    let (true, Some(id)) = (forget, link) else {
+        return;
+    };
+    let Ok(store) = trust::Store::linked(&id) else {
+        return;
+    };
+    let removed = tokio::task::spawn_blocking(move || store.delete(None)).await;
+    if !matches!(removed, Ok(Ok(()))) {
+        log::warn!("Could not remove the unlinked device's recording record from Keychain.");
+    }
+}
+
 struct MacTake {
-    recorder: Recorder,
+    take_frame: TakeFrame,
+    recorder: Arc<std::sync::Mutex<Recorder>>,
     audio_source: AudioSource,
     destination: PathBuf,
     partial: PathBuf,
@@ -126,8 +242,10 @@ impl Take for MacTake {
         self.audio_source
     }
 
-    fn finish(mut self: Box<Self>) -> Result<PathBuf, String> {
-        self.recorder.stop()?;
+    fn finish(self: Box<Self>) -> Result<PathBuf, String> {
+        // Detach first so late drag events cannot race finalization or a new take.
+        drop(self.take_frame);
+        self.recorder.lock().unwrap().stop()?;
         if self.partial.metadata().map_err(|e| e.to_string())?.len() == 0 {
             return Err("The Mac did not produce any video frames".into());
         }
@@ -136,10 +254,8 @@ impl Take for MacTake {
     }
 }
 
-fn portrait(app: &AppHandle) -> Result<SelectedFrame, String> {
-    let state = app.state::<AppState>();
-    let frame = (*state.capture_region.lock().unwrap())
-        .ok_or("Choose a portrait capture frame on the Mac")?;
+fn portrait(selected: Option<SelectedFrame>) -> Result<SelectedFrame, String> {
+    let frame = selected.ok_or("Choose a portrait capture frame on the Mac")?;
     // The outline rounds CSS points to integer display coordinates at mouse-up.
     if frame.width < 20
         || frame.height < 20
@@ -148,6 +264,27 @@ fn portrait(app: &AppHandle) -> Result<SelectedFrame, String> {
         return Err("Choose a 9:16 frame on the Mac".into());
     }
     Ok(frame)
+}
+
+fn portrait_preview(
+    selection: impl Fn() -> (u64, Option<SelectedFrame>),
+    sample: impl FnOnce(SelectedFrame) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let (generation, selected) = selection();
+    let frame = portrait(selected)?;
+    let jpeg = sample(frame)?;
+    // A pan can move faster than a screenshot completes. Deliver that sample only
+    // while the same selection is still active, with just its origin allowed to move.
+    let (latest, selected) = selection();
+    let current = portrait(selected)?;
+    if latest != generation
+        || current.display_id != frame.display_id
+        || current.width != frame.width
+        || current.height != frame.height
+    {
+        return Err("The capture frame changed".into());
+    }
+    Ok(jpeg)
 }
 
 fn capture(app: AppHandle) -> Capture {
@@ -161,13 +298,10 @@ fn capture(app: AppHandle) -> Capture {
             AudioSource::selected(enabled, device.as_deref())
         }),
         preview: Arc::new(move || {
-            let frame = portrait(&app)?;
-            let jpeg = screen_capture::preview_jpeg(frame.display_id, frame.region())?;
-            // Discard an in-flight frame when the user moved or cleared the selection.
-            if portrait(&app)? != frame {
-                return Err("The capture frame changed".into());
-            }
-            Ok(jpeg)
+            portrait_preview(
+                || frame::snapshot(&app),
+                |frame| screen_capture::preview_jpeg(frame.display_id, frame.region()),
+            )
         }),
     }
 }
@@ -178,7 +312,8 @@ fn start_recorder(app: AppHandle) -> Start {
             return Err("Finish the desktop recording first.".into());
         }
         let state = app.state::<AppState>();
-        let frame = portrait(&app)?;
+        let mut take_frame = TakeFrame::begin(&app)?;
+        let frame = portrait(take_frame.selected())?;
         let root = state.output_folder.lock().unwrap().clone();
         let project = state
             .current_project
@@ -204,7 +339,10 @@ fn start_recorder(app: AppHandle) -> Start {
         let audio_source = config.audio_source();
         let mut recorder = Recorder::new(config)?;
         recorder.start()?;
+        let recorder = Arc::new(std::sync::Mutex::new(recorder));
+        take_frame.attach(&recorder);
         Ok(Box::new(MacTake {
+            take_frame,
             recorder,
             audio_source,
             destination,
@@ -286,6 +424,10 @@ pub async fn remote_close() {
 #[tauri::command]
 pub async fn remote_pause() -> Result<(), String> {
     let mut remote = REMOTE.lock().await;
+    if remote.link().is_some() {
+        remote.stop().await;
+        return Ok(());
+    }
     remote.stop().await;
     *remote = Remote::Paused;
     keychain(trust::pause)
@@ -297,6 +439,9 @@ pub async fn remote_pause() -> Result<(), String> {
 #[tauri::command]
 pub async fn remote_forget() -> Result<(), String> {
     let mut remote = REMOTE.lock().await;
+    if remote.link().is_some() {
+        return Err("Manage this device from My Devices.".into());
+    }
     remote.stop().await;
     *remote = Remote::Paused;
     keychain(trust::forget).await?;

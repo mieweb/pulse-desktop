@@ -100,7 +100,7 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
       {sheet === 'frame' && (
         <Sheet title="Capture area" onClose={() => setSheet(null)}>
           <p>{frame ? label + ' · ' + frame[2] + ' × ' + frame[3] + ' pt.' : 'Full screen selected.'}
-            {remoteActive ? ' The iPhone shutter needs a 9:16 frame.' : !frame && ' Choose a shape, then drag on your display.'}</p>
+            {remoteActive ? ' The remote shutter needs a 9:16 frame.' : !frame && ' Choose a shape, then drag on your display.'}</p>
           <div className="frame-options">
             {frames.map(({ ratio, Icon, label: name }) => (
               <button key={ratio} disabled={busy || locked || (remoteActive && ratio !== '9:16')}
@@ -109,7 +109,8 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
               </button>
             ))}
           </div>
-          {frame && <p>Drag inside the existing frame to move it, or draw a new one.</p>}
+          {isMac && <p>Drag the border or grip to pan. The frame is blue when ready and red while
+            recording. Its size stays fixed during a take.</p>}
           {!remoteActive && <button className="secondary-action" disabled={!frame || busy || locked}
             onClick={() => act(async () => {
               await invoke('clear_capture_region');
@@ -148,7 +149,7 @@ export function SettingsPanel({ settings, onSettingsChange, capture, status, loc
           {devices.some(d => d.is_system_audio) && (
             <p id="mac-audio-scope">Mac system audio records sound from other apps across your Mac, including apps outside the frame. It leaves the microphone off.</p>
           )}
-          {isMac && <p>Choosing the iPhone microphone in Pulse Cam overrides this setting. You’ll hear your voice in the iPhone project only.</p>}
+          {isMac && <p>Choosing the device microphone in Pulse Cam overrides this setting. You’ll hear your voice in the Pulse Cam project only.</p>}
           {error && <p role="alert">{error}</p>}
         </Sheet>
       )}

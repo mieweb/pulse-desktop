@@ -34,6 +34,13 @@ impl SelectedFrame {
     }
 }
 
+#[derive(Default)]
+pub struct CaptureArea {
+    pub selected: Option<SelectedFrame>,
+    #[cfg(target_os = "macos")]
+    pub pan: crate::frame::Pan,
+}
+
 /// Application state for managing recording settings
 pub struct AppState {
     pub output_folder: Mutex<PathBuf>,
@@ -44,7 +51,7 @@ pub struct AppState {
     #[allow(dead_code)]
     pub is_recording: Mutex<bool>,
     pub capturer: Mutex<Option<ScreenCapturer>>,
-    pub capture_region: Mutex<Option<SelectedFrame>>,
+    pub capture_region: Mutex<CaptureArea>,
     pub current_project: Mutex<Option<String>>,
     pub watcher_control: Mutex<Option<WatcherControl>>,
     
@@ -80,7 +87,7 @@ impl AppState {
             clip_count: Mutex::new(0),
             is_recording: Mutex::new(false),
             capturer: Mutex::new(None),
-            capture_region: Mutex::new(None), // Start with full screen (no region)
+            capture_region: Mutex::new(CaptureArea::default()), // Start with full screen (no region)
             current_project: Mutex::new(None),
             watcher_control: Mutex::new(None),
             

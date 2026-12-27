@@ -63,6 +63,25 @@ let mut recorder = Recorder::new(config)?;
 recorder.start()?;
 ```
 
+### Pan a recording on macOS
+
+On a blocking worker call `recorder.pan_to(display_id, region)?` during a region recording.
+Use the same display and crop dimensions throughout the take. Move only the top-left
+origin, in logical points within that display. Coalesce drag events while waiting for a
+reply. Publish the new location to the preview only after the call succeeds.
+
+The recorder updates the running ScreenCaptureKit stream in place. The MP4 writer, movie
+dimensions, audio inputs and timeline stay active. A rejected update leaves the old crop
+in place. If the system fails to acknowledge the move within one second, the recorder
+freezes video at the last frame to avoid capturing an uncertain area. Stop the take to
+finalize it.
+
+After starting the take, get a `StopMarker` from `recorder.stop_marker()` before sharing
+the recorder with the pan worker. At shutter release or remote Stop, call `marker.mark()`
+before waiting for an in-flight update. This sets the MP4 end time and stops accepting
+new video and audio samples. Once the update returns, call `recorder.stop()` to finalize
+the file. Each take uses a new recorder and marker.
+
 ## Recording audio
 
 For microphone recording, enable `capture_microphone` and leave `microphone_device_id` unset
@@ -84,14 +103,16 @@ microphone or temporary file and can run alongside a recording. Missing permissi
 an invalid display or crop, or a busy or slow capture returns an error. The caller
 waits up to one second for ScreenCaptureKit.
 
-Run `bash tests/macos-preview.sh` to check the crop and JPEG encoder on synthetic
-input. This test opens no display and needs no capture permission.
+Run `bash tests/macos-preview.sh` to check crop bounds, live pan acknowledgments and errors,
+preservation of stream settings, the MP4 end time when a pan stalls, and the JPEG encoder
+on synthetic input. This test opens no display and needs no capture permission.
 
 For an integration check, run `bash tests/macos-region.sh` from a terminal that already has
 Screen Recording access. An isolated window draws red and green bands surrounded by blue.
-The test restricts capture to that window, disables cursor and microphone capture, then checks
-the H.264 recording and the JPEGs returned before and during recording. It rejects blue pixels
-outside the crop and blank edges caused by incorrect scaling.
+The test restricts capture to that window and disables cursor and microphone capture. It
+pans to a second pair of bands with reversed colors during one H.264 recording. It checks
+both ends of the movie and the corresponding JPEGs for the expected colors, rejecting
+blue pixels outside the crop and blank edges caused by incorrect scaling.
 
 ## Platform Requirements
 

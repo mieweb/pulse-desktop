@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Film, FolderPlus, GripVertical, Mic, Play, Plus, Redo2, Trash2, Undo2 } from 'lucide-react';
+import { Film, FolderPlus, GripVertical, Mic, Play, Plus, Redo2, Trash2, Undo2, UsersRound } from 'lucide-react';
 import type { ProjectTimeline, TimelineEntry } from '../types';
 import { useUndoRedo } from '../hooks/useUndoRedo';
 import { useActivity } from '../hooks/useActivity';
@@ -13,6 +13,8 @@ interface ClipsListProps {
   outputFolder: string;
   refreshKey?: string | number;
   onNewProject?: () => void;
+  onShareClip?: (clip: { project: string; filename: string }) => void;
+  shareDisabled?: boolean;
   onClipsUpdate: () => void;
   debugDragDrop?: boolean;
   debugAriaFocus?: boolean;
@@ -82,7 +84,7 @@ export default function ClipsList(props: ClipsListProps) {
 }
 
 function ProjectClips({
-  projectName, outputFolder, refreshKey, onClipsUpdate, debugAriaFocus, debugDragDrop,
+  projectName, outputFolder, refreshKey, onClipsUpdate, onShareClip, shareDisabled, debugAriaFocus, debugDragDrop,
 }: ClipsListProps & { projectName: string }) {
   const { updateActivity } = useActivity();
   const { state: clips, setState: setClips, canUndo, canRedo, undo, redo, clearHistory } = useUndoRedo<TimelineEntry[]>([]);
@@ -91,18 +93,21 @@ function ProjectClips({
   const [drag, setDrag] = useState<{ from: number; to: number } | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState('');
+  const [pendingShare, setPendingShare] = useState<TimelineEntry | null>(null);
   const visibleClips = clips.filter(clip => !clip.deleted);
   const duration = formatDuration(visibleClips.reduce((total, clip) => total + clip.durationMs, 0));
   const previousClips = useRef(clips);
-  const writes = useRef(Promise.resolve());
+  const writes = useRef(Promise.resolve(true));
 
   useEffect(() => {
     let cancelled = false;
     async function loadClips() {
       try {
-        await writes.current;
+        const pending = writes.current;
+        await pending;
         const timeline = await invoke<ProjectTimeline>('get_project_timeline', { projectName });
-        if (cancelled) return;
+        if (cancelled || pending !== writes.current) return;
+        writes.current = Promise.resolve(true);
         // Native recording appends to the timeline. Display the latest take first.
         const entries = [...timeline.entries].reverse();
         previousClips.current = entries;
@@ -133,17 +138,36 @@ function ProjectClips({
       const byId = new Map(timeline.entries.map(clip => [clip.id, clip]));
       if (clips.length !== byId.size || clips.some(clip => byId.get(clip.id)?.filename !== clip.filename)) {
         setError('The project changed. Refresh it before editing clips.');
-        return;
+        return false;
       }
       timeline.entries = [...clips].reverse();
       await invoke('save_project_timeline', { projectName, timeline });
       onClipsUpdate();
       setError(null);
+      return true;
     }).catch(err => {
       console.error('Failed to save timeline:', err);
       setError('Couldn’t save clip changes. Refresh the project to try again.');
+      return false;
     });
   }, [clips, projectName, onClipsUpdate]);
+
+  // Native sharing checks the saved timeline. Undo can make a clip visible
+  // before its removal has been cleared on disk.
+  useEffect(() => {
+    if (!pendingShare) return;
+    if (shareDisabled || !clips.includes(pendingShare)) {
+      setPendingShare(null);
+      return;
+    }
+    let cancelled = false;
+    void writes.current.then(saved => {
+      if (cancelled) return;
+      setPendingShare(null);
+      if (saved) onShareClip?.({ project: projectName, filename: pendingShare.filename });
+    });
+    return () => { cancelled = true; };
+  }, [pendingShare, clips, projectName, onShareClip, shareDisabled]);
 
   function moveClip(from: number, to: number) {
     if (from === to || to < 0 || to >= visibleClips.length) return;
@@ -318,6 +342,19 @@ function ProjectClips({
                     >
                       <Play size={16} aria-hidden="true" />
                     </button>
+                    {onShareClip && (
+                      <button
+                        type="button" className="clip-button" disabled={shareDisabled || !!pendingShare}
+                        onClick={() => {
+                          updateActivity();
+                          setPendingShare(clip);
+                        }}
+                        title="Add to shared Pulse…" aria-label={`Add ${name} to shared Pulse…`}
+                        aria-haspopup="dialog"
+                      >
+                        <UsersRound size={16} aria-hidden="true" />
+                      </button>
+                    )}
                     <button
                       type="button" className="clip-button clip-delete" onClick={() => deleteClip(clip)}
                       title="Remove clip" aria-label={`Remove ${name}`}

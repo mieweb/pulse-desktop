@@ -3,6 +3,7 @@
 use crate::state::SelectedFrame;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use std::sync::{Arc, Mutex};
 use screen_capture::{Recorder, RecordingConfig};
 use log::{debug, info};
 
@@ -12,7 +13,7 @@ pub struct ScreenCapturer {
     #[allow(dead_code)]
     is_recording: bool,
     start_time: Option<Instant>,
-    recorder: Option<Recorder>,
+    recorder: Option<Arc<Mutex<Recorder>>>,
     mic_enabled: bool,
     audio_device_id: Option<String>,
     pre_initialized: bool,
@@ -74,7 +75,7 @@ impl ScreenCapturer {
             .map_err(|e| format!("Failed to create recorder: {}", e))?;
 
         self.prepared_region = region;
-        self.recorder = Some(recorder);
+        self.recorder = Some(Arc::new(Mutex::new(recorder)));
         self.prepared_output_path = Some(output_path);
         self.pre_initialized = true;
         
@@ -110,7 +111,7 @@ impl ScreenCapturer {
 
         // Start recording (should be instant if pre-initialized)
         if let Some(ref mut recorder) = self.recorder {
-            recorder.start()
+            recorder.lock().unwrap().start()
                 .map_err(|e| format!("Failed to start recording: {}", e))?;
 
             let startup_duration = start_time.elapsed();
@@ -123,6 +124,12 @@ impl ScreenCapturer {
         }
 
         Ok(())
+    }
+
+    pub fn attach_frame(&self, frame: &mut crate::frame::TakeFrame) {
+        if let Some(recorder) = self.recorder.as_ref() {
+            frame.attach(recorder);
+        }
     }
 
     /// Stop recording and save the file
@@ -142,8 +149,8 @@ impl ScreenCapturer {
             .ok_or("No prepared output path available")?;
 
         // Stop the recorder
-        if let Some(mut recorder) = self.recorder.take() {
-            let (_, recorded_duration) = recorder.stop()
+        if let Some(recorder) = self.recorder.take() {
+            let (_, recorded_duration) = recorder.lock().unwrap().stop()
                 .map_err(|e| format!("Failed to stop recording: {}", e))?;
             
             info!("📊 Recording complete: {:.2}s", recorded_duration);
@@ -203,7 +210,7 @@ impl ScreenCapturer {
     #[allow(dead_code)]
     pub fn duration(&self) -> f64 {
         if let Some(recorder) = &self.recorder {
-            recorder.duration()
+            recorder.lock().unwrap().duration()
         } else {
             0.0
         }

@@ -40,6 +40,8 @@ mod macos;
 mod windows;
 
 #[cfg(target_os = "macos")]
+pub use macos::bridge::StopMarker;
+#[cfg(target_os = "macos")]
 use macos::NativeRecorder;
 #[cfg(target_os = "windows")]
 use windows::NativeRecorder;
@@ -268,6 +270,28 @@ impl Recorder {
         Ok(())
     }
     
+    /// Pan a running Mac recording on a blocking worker. The origin is in
+    /// display-local points. Keep the same display, width and height throughout
+    /// the take, and only publish the new position once this returns success.
+    #[cfg(target_os = "macos")]
+    pub fn pan_to(&mut self, display_id: u32, region: CaptureRegion) -> Result<(), String> {
+        if self.state != RecordingState::Recording {
+            return Err("Recorder is not recording".into());
+        }
+        self.native.pan_to(display_id, region)?;
+        self.config.region = Some(region);
+        Ok(())
+    }
+
+    /// Obtain a release signal before handing the recorder to a pan worker.
+    #[cfg(target_os = "macos")]
+    pub fn stop_marker(&self) -> Option<StopMarker> {
+        if self.state != RecordingState::Recording {
+            return None;
+        }
+        self.native.stop_marker()
+    }
+
     /// Stop recording and finalize the video file
     pub fn stop(&mut self) -> Result<(PathBuf, f64), String> {
         if self.state != RecordingState::Recording {

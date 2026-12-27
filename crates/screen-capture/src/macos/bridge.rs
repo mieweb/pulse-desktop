@@ -9,6 +9,7 @@
 use std::ffi::{c_void, CString};
 use std::os::raw::c_char;
 use std::ptr;
+use std::sync::Arc;
 
 // Opaque types for Objective-C objects
 #[repr(C)]
@@ -52,7 +53,15 @@ extern "C" {
     // Start recording
     // Returns 0 on success, non-zero on error
     pub fn sc_recorder_start(recorder: *mut SCRecorder) -> i32;
+
+    pub fn sc_recorder_pan(
+        recorder: *mut SCRecorder,
+        display_id: u32,
+        region: crate::CaptureRegion,
+    ) -> i32;
     
+    pub fn sc_recorder_mark_stop(recorder: *mut SCRecorder);
+
     // Stop recording
     // Returns 0 on success, non-zero on error
     pub fn sc_recorder_stop(recorder: *mut SCRecorder) -> i32;
@@ -147,11 +156,27 @@ pub fn get_audio_devices() -> Result<Vec<AudioDevice>, String> {
 
 // Safe Rust wrapper
 pub struct ScreenCaptureRecorder {
-    recorder: *mut SCRecorder,
+    recorder: Arc<RecorderHandle>,
 }
 
-unsafe impl Send for ScreenCaptureRecorder {}
-unsafe impl Sync for ScreenCaptureRecorder {}
+struct RecorderHandle {
+    ptr: *mut SCRecorder,
+}
+
+// Only the thread-safe release marker can race the exclusive start/pan/stop
+// calls. Both owners keep the native pointer alive for the entire call.
+unsafe impl Send for RecorderHandle {}
+unsafe impl Sync for RecorderHandle {}
+
+/// A one-shot release signal for an active Mac take.
+pub struct StopMarker(Arc<RecorderHandle>);
+
+impl StopMarker {
+    /// Freeze the clip boundary now. The recorder still needs to be stopped.
+    pub fn mark(self) {
+        unsafe { sc_recorder_mark_stop(self.0.ptr) };
+    }
+}
 
 impl ScreenCaptureRecorder {
     pub fn new(config: &crate::RecordingConfig) -> Result<Self, String> {
@@ -173,11 +198,17 @@ impl ScreenCaptureRecorder {
             return Err(unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy().into_owned());
         }
 
-        Ok(Self { recorder })
+        Ok(Self {
+            recorder: Arc::new(RecorderHandle { ptr: recorder }),
+        })
+    }
+
+    pub fn stop_marker(&self) -> StopMarker {
+        StopMarker(self.recorder.clone())
     }
     
     pub fn start(&mut self) -> Result<(), String> {
-        let result = unsafe { sc_recorder_start(self.recorder) };
+        let result = unsafe { sc_recorder_start(self.recorder.ptr) };
         if result != 0 {
             let error = self.get_error();
             return Err(format!("Failed to start: {}", error));
@@ -185,8 +216,16 @@ impl ScreenCaptureRecorder {
         Ok(())
     }
     
+    pub fn pan_to(&mut self, display_id: u32, region: crate::CaptureRegion) -> Result<(), String> {
+        // Exclusive access serializes updates with each other and with Stop.
+        if unsafe { sc_recorder_pan(self.recorder.ptr, display_id, region) } != 0 {
+            return Err(self.get_error());
+        }
+        Ok(())
+    }
+
     pub fn stop(&mut self) -> Result<(), String> {
-        let result = unsafe { sc_recorder_stop(self.recorder) };
+        let result = unsafe { sc_recorder_stop(self.recorder.ptr) };
         if result != 0 {
             let error = self.get_error();
             return Err(format!("Failed to stop: {}", error));
@@ -195,12 +234,12 @@ impl ScreenCaptureRecorder {
     }
     
     pub fn duration(&self) -> f64 {
-        unsafe { sc_recorder_duration(self.recorder) }
+        unsafe { sc_recorder_duration(self.recorder.ptr) }
     }
     
     fn get_error(&self) -> String {
         unsafe {
-            let err_ptr = sc_recorder_last_error(self.recorder);
+            let err_ptr = sc_recorder_last_error(self.recorder.ptr);
             if err_ptr.is_null() {
                 return "Unknown error".to_string();
             }
@@ -211,11 +250,9 @@ impl ScreenCaptureRecorder {
     }
 }
 
-impl Drop for ScreenCaptureRecorder {
+impl Drop for RecorderHandle {
     fn drop(&mut self) {
-        if !self.recorder.is_null() {
-            unsafe { sc_recorder_free(self.recorder) };
-        }
+        unsafe { sc_recorder_free(self.ptr) };
     }
 }
 

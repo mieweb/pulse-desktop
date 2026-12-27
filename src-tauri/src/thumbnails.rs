@@ -10,7 +10,7 @@ extern "C" {
     fn free(ptr: *mut c_void);
 }
 
-fn clip_path(root: &Path, project_name: &str, filename: &str) -> Option<PathBuf> {
+pub(crate) fn clip_path(root: &Path, project_name: &str, filename: &str) -> Option<PathBuf> {
     for component in [project_name, filename] {
         if Path::new(component).file_name() != Some(OsStr::new(component))
             || component.contains('\\')

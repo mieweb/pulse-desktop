@@ -8,6 +8,18 @@
 .library header, .library-tools { display: flex; align-items: center; justify-content: space-between; }
 .library header { padding: 0 21px; min-height: 76px; }
 .library h1 { font-size: 31px; font-weight: 720; letter-spacing: -1px; }
+.shared-pulses {
+  margin: 0 12px 14px;
+  padding: 10px;
+  gap: 10px;
+  background: var(--fill);
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.shared-pulses svg:first-child { color: var(--accent); }
+.shared-pulses + .shared-pulses { margin-top: -7px; }
+.shared-pulses svg:last-child { margin-inline-start: auto; color: var(--secondary); }
 .library-tools { color: var(--secondary); padding: 0 17px 5px 22px; }
 .library-tools h2 { font-size: 13px; font-weight: 600; }
 .library-tools button { padding: 7px; border-radius: 50%; }

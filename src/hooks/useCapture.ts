@@ -4,6 +4,7 @@ import type { AspectRatio } from '../types';
 
 export const isMac = navigator.platform.includes('Mac');
 export type RemoteStatus = {
+  linked?: boolean;
   qr: string | null;
   phase: 'inviting' | 'approval' | 'paired' | 'recording' | 'closed' | 'waiting' | 'paused' | 'offline';
   peer: string | null;

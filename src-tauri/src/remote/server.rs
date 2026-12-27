@@ -36,6 +36,7 @@ use uuid::Uuid;
 const INVITE_LIFETIME: Duration = Duration::from_secs(120);
 const RECORDING_LEASE: Duration = Duration::from_secs(10);
 const PHONE_PRESENT: Duration = Duration::from_secs(8);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const RECENT_TAKE_LIMIT: usize = 256;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(300);
 const PREVIEW_VISIBLE: Duration = Duration::from_secs(3);
@@ -101,6 +102,7 @@ pub struct Session {
     pub port: u16,
     pub pin: String,
     pub network: Network,
+    pub(super) link: Option<String>,
     capture: Capture,
     preview_slot: Arc<Mutex<Option<Instant>>>,
     inner: Mutex<Inner>,
@@ -124,6 +126,7 @@ struct Inner {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub phase: &'static str,
+    pub linked: bool,
     pub qr: Option<String>,
     pub peer: Option<String>,
     pub previewing: bool,
@@ -135,11 +138,29 @@ fn secret() -> String {
 }
 
 pub async fn listen(network: Network, capture: Capture) -> Result<Arc<Session>, String> {
-    open(network, capture, Store::default(), false).await
+    open(network, capture, Store::default(), Access::Invite).await
 }
 
 pub async fn resume(network: Network, capture: Capture) -> Result<Arc<Session>, String> {
-    open(network, capture, Store::default(), true).await
+    open(network, capture, Store::default(), Access::Resume).await
+}
+
+enum Access<'a> {
+    Invite,
+    Resume,
+    Linked(&'a str),
+}
+
+// Only the authenticated My Devices channel can request a new credential.
+// Never expose this as a separate HTTP route or a webview command.
+pub(super) async fn linked(
+    network: Network,
+    capture: Capture,
+    store: Store,
+) -> Result<(Arc<Session>, String), String> {
+    let token = secret();
+    let session = open(network, capture, store, Access::Linked(&token)).await?;
+    Ok((session, token))
 }
 
 #[cfg(test)]
@@ -149,24 +170,27 @@ pub async fn resume_for_test(
     capture: Capture,
 ) -> Result<Arc<Session>, String> {
     let store = previous.inner.lock().await.store.clone();
-    open(network, capture, store, true).await
+    open(network, capture, store, Access::Resume).await
 }
 
 async fn open(
     network: Network,
     capture: Capture,
     store: Store,
-    resume: bool,
+    access: Access<'_>,
 ) -> Result<Arc<Session>, String> {
     let (store, saved) =
         tokio::task::spawn_blocking(move || store.load().map(|saved| (store, saved)))
             .await
             .map_err(|e| e.to_string())??;
-    match (resume, saved.is_some()) {
-        (true, false) => return Err("Pair an iPhone first".into()),
-        (false, true) => return Err("Forget the current iPhone before pairing another one.".into()),
-        _ => {}
-    }
+    let token = match (access, saved.is_some()) {
+        (Access::Resume, false) => return Err("Pair an iPhone first".into()),
+        (Access::Invite, true) => {
+            return Err("Forget the current iPhone before pairing another one.".into())
+        }
+        (Access::Linked(token), _) => Some(token),
+        _ => None,
+    };
     let preferred = saved.as_ref().map_or(0, |r| r.saved.port);
     let listener = match TcpListener::bind((network.address, preferred)).await {
         Err(e) if preferred != 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -176,7 +200,7 @@ async fn open(
     }
     .map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let (session, tls) = prepare(network, port, capture, store, saved).await?;
+    let (session, tls) = prepare(network, port, capture, store, saved, token).await?;
     let mut closed = session.closing.subscribe();
     let routes = Router::new()
         .route("/pair", post(pair))
@@ -215,7 +239,7 @@ async fn open(
                             let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
                             tokio::pin!(conn);
                             tokio::select! {
-                                _ = tokio::time::timeout(Duration::from_secs(120), &mut conn) => {},
+                                _ = tokio::time::timeout(REQUEST_TIMEOUT, &mut conn) => {},
                                 _ = revoked.changed() => {
                                     // Let an in-flight disconnect response flush, then end active transfers.
                                     let _ = tokio::time::timeout(Duration::from_millis(100), &mut conn).await;
@@ -254,6 +278,12 @@ async fn open(
                 safety.close().await;
                 break;
             }
+            // The legacy listener can resume as soon as this controller leaves.
+            // A slow MP4 transfer or import can pause heartbeats before the ACK.
+            if safety.link.is_some() && state.can_yield() {
+                safety.closing.send_replace(true);
+                break;
+            }
         }
     });
     Ok(session)
@@ -267,7 +297,11 @@ async fn prepare(
     capture: Capture,
     store: Store,
     saved: Option<Record>,
+    linked_token: Option<&str>,
 ) -> Result<(Arc<Session>, TlsAcceptor), String> {
+    if store.link.is_some() != linked_token.is_some() {
+        return Err("The remote credential does not match this device.".into());
+    }
     let endpoint = Saved {
         interface: network.name.clone(),
         address: network.address,
@@ -275,7 +309,7 @@ async fn prepare(
         enabled: true,
     };
     let previous = saved.as_ref().map(|record| record.generation);
-    let record = match saved {
+    let mut record = match saved {
         Some(restored) => Record {
             generation: Uuid::new_v4(),
             saved: endpoint,
@@ -306,7 +340,12 @@ async fn prepare(
         )
         .map_err(|e| e.to_string())?;
     let tls = TlsAcceptor::from(Arc::new(config));
-    let invite = previous.is_none().then(secret);
+    // A resumed personal link gets a fresh bearer. Its old bearer can never
+    // authorize a later session, including one recovering an unacknowledged MP4.
+    if let Some(token) = linked_token {
+        record.verifier = Some(Sha256::digest(token.as_bytes()).into());
+    }
+    let invite = record.verifier.is_none().then(secret);
     let uri = invite.as_ref().map(|invite| {
         format!(
             "pulsecam://desktop?host={}&port={port}&pin={pin}&invite={invite}",
@@ -329,12 +368,12 @@ async fn prepare(
         store,
         completed: record.acknowledged.into_iter().collect(),
         record,
-        last_seen: None,
+        last_seen: linked_token.map(|_| Instant::now()),
         last_preview: None,
         recording: None,
         error: None,
     };
-    if previous.is_some() {
+    if inner.record.verifier.is_some() {
         inner.persist(previous).await?;
     }
     let session = Arc::new(Session {
@@ -344,6 +383,7 @@ async fn prepare(
         port,
         pin,
         network,
+        link: inner.store.link.clone(),
         capture,
         preview_slot: Arc::new(Mutex::new(None)),
         closing,
@@ -366,6 +406,14 @@ impl Inner {
             && self.recording.is_none()
             && self.last_seen.is_none_or(|t| t.elapsed() >= PHONE_PRESENT)
     }
+
+    fn can_yield(&self) -> bool {
+        self.waiting()
+            && (self.record.ready.is_none()
+                || self
+                    .last_seen
+                    .is_none_or(|seen| seen.elapsed() >= REQUEST_TIMEOUT))
+    }
 }
 
 impl Session {
@@ -375,6 +423,21 @@ impl Session {
 
     pub fn busy(&self) -> bool {
         !self.closed() && self.inner.try_lock().map_or(true, |state| !state.waiting())
+    }
+
+    // Check the lease and retire the old listener under the same lock used to
+    // authorize HTTP requests. An arriving shutter cannot slip between them.
+    pub(super) async fn yield_to(&self, link: &str) -> Result<(), String> {
+        let state = self.inner.lock().await;
+        if self.closed() {
+            return Ok(());
+        }
+        let refreshing = self.link.as_deref() == Some(link);
+        if state.recording.is_some() || (!refreshing && !state.can_yield()) {
+            return Err("Another remote is active. Finish that session first.".into());
+        }
+        self.closing.send_replace(true);
+        Ok(())
     }
 
     pub async fn status(&self) -> Status {
@@ -394,6 +457,7 @@ impl Session {
         };
         Status {
             phase,
+            linked: self.link.is_some(),
             qr: self
                 .qr
                 .as_ref()
@@ -776,6 +840,7 @@ async fn disconnect_inner(session: Arc<Session>, headers: HeaderMap) -> ApiResul
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+    use crate::remote::{Listener, Remote};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Fixture(PathBuf);
@@ -803,6 +868,15 @@ mod contract_tests {
             audio_source: Arc::new(|| AudioSource::System),
             preview: Arc::new(|| panic!("Only a preview request can read the screen")),
         }
+    }
+
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
     }
 
     async fn approve(session: &Arc<Session>) -> HeaderMap {
@@ -838,13 +912,7 @@ mod contract_tests {
         let res = approval.await.unwrap().unwrap();
         let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
         let json: Value = serde_json::from_slice(&bytes).unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            format!("Bearer {}", json["token"].as_str().unwrap())
-                .parse()
-                .unwrap(),
-        );
+        let headers = bearer(json["token"].as_str().unwrap());
         let replay = pair(
             State(session.clone()),
             peer,
@@ -863,6 +931,155 @@ mod contract_tests {
     }
 
     #[tokio::test]
+    async fn linked_access_never_takes_over_a_qr_invitation_or_active_phone() {
+        let key = "a".repeat(32);
+        let store = Store::default();
+        let capture = recorder(Arc::new(|_, _| panic!("No recording was requested")));
+        let (qr, _) = prepare(network(), 5555, capture.clone(), store.clone(), None, None)
+            .await
+            .unwrap();
+        assert!(qr.yield_to(&key).await.is_err());
+        let phone = approve(&qr).await;
+        assert!(!qr.status().await.linked);
+        let mut remote = Remote::Live(Listener::new(qr.clone()));
+        remote.close_linked(None).await;
+        remote.close_linked(Some(&key)).await;
+        assert!(remote.session().is_ok());
+        assert!(qr.yield_to(&key).await.is_err());
+        qr.inner.lock().await.last_seen = Some(Instant::now() - PHONE_PRESENT);
+        qr.yield_to(&key).await.unwrap();
+        assert!(qr.closed());
+        assert_eq!(
+            heartbeat(State(qr), phone.clone()).await.unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (resumed, _) = prepare(
+            network(),
+            5556,
+            capture,
+            store.clone(),
+            store.load().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        heartbeat(State(resumed), phone).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_link_that_recorded_can_recover_a_take_with_a_fresh_grant() {
+        let id = Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!("linked-{id}.mp4"));
+        std::fs::write(&path, b"personal take").unwrap();
+        let file = path.clone();
+        let capture = recorder(Arc::new(move |_, _| Ok(Box::new(Fixture(file.clone())))));
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let store = Store::linked(&a).unwrap();
+        let token = secret();
+        let (first, _) = prepare(
+            network(),
+            5555,
+            capture.clone(),
+            store.clone(),
+            None,
+            Some(&token),
+        )
+        .await
+        .unwrap();
+        let status = first.status().await;
+        assert!(status.linked && status.qr.is_none() && first.uri.is_empty());
+        assert_eq!(status.phase, "paired");
+        assert!(first.approve().await.is_err());
+        assert!(first.yield_to(&b).await.is_err());
+        assert!(!serde_json::to_string(&status).unwrap().contains(&token));
+        assert!(!serde_json::to_string(&store.load().unwrap())
+            .unwrap()
+            .contains(&token));
+        let take = || TakeId {
+            take_id: id,
+            phone_mic: false,
+        };
+        start_take_inner(first.clone(), bearer(&token), take())
+            .await
+            .unwrap();
+        assert!(first.yield_to(&a).await.is_err());
+        assert!(first.yield_to(&b).await.is_err());
+        // A different link dropping cannot interrupt the take. Losing the active
+        // channel finishes the take and invalidates its bearer.
+        let mut remote = Remote::Live(Listener::new(first.clone()));
+        remote.close_linked(Some(&b)).await;
+        assert_eq!(first.status().await.phase, "recording");
+        remote.close_linked(Some(&a)).await;
+        assert!(remote.session().is_err());
+        assert_eq!(
+            heartbeat(State(first.clone()), bearer(&token))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let other_token = secret();
+        let (other, _) = prepare(
+            network(),
+            5556,
+            capture.clone(),
+            Store::linked(&b).unwrap(),
+            None,
+            Some(&other_token),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            clip(State(other.clone()), bearer(&other_token), Path(id))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        other.close().await;
+
+        let fresh = secret();
+        let (retry, _) = prepare(
+            network(),
+            5557,
+            capture,
+            store.clone(),
+            store.load().unwrap(),
+            Some(&fresh),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.pin, retry.pin);
+        assert_ne!(other.pin, retry.pin);
+        for stale in [&other_token, &token] {
+            assert_eq!(
+                clip(State(retry.clone()), bearer(stale), Path(id))
+                    .await
+                    .unwrap_err()
+                    .0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let response = clip(State(retry.clone()), bearer(&fresh), Path(id))
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"personal take");
+        retry.inner.lock().await.last_seen = Some(Instant::now() - PHONE_PRESENT);
+        assert!(retry.yield_to(&b).await.is_err());
+        ack_inner(retry.clone(), bearer(&fresh), take())
+            .await
+            .unwrap();
+        assert!(store.load().unwrap().unwrap().ready.is_none());
+        retry.yield_to(&a).await.unwrap();
+        assert!(retry.closed());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn saved_pair_reconnects_without_invite_and_can_be_revoked() {
         let store = Store::default();
         let start: Start = Arc::new(|_, _| panic!("A heartbeat must not operate the recorder"));
@@ -871,6 +1088,7 @@ mod contract_tests {
             5555,
             recorder(start.clone()),
             store.clone(),
+            None,
             None,
         )
         .await
@@ -889,6 +1107,7 @@ mod contract_tests {
             recorder(start),
             store.clone(),
             store.load().unwrap(),
+            None,
         )
         .await
         .unwrap();
@@ -964,7 +1183,7 @@ mod contract_tests {
                 _ => Err("No selected frame".into()),
             }),
         };
-        let (session, _) = prepare(network(), 5555, capture, Store::default(), None)
+        let (session, _) = prepare(network(), 5555, capture, Store::default(), None, None)
             .await
             .unwrap();
         let state = State(session.clone());
@@ -1041,7 +1260,7 @@ mod contract_tests {
                 Ok(vec![1])
             }),
         };
-        let (session, _) = prepare(network(), 5555, capture, Store::default(), None)
+        let (session, _) = prepare(network(), 5555, capture, Store::default(), None, None)
             .await
             .unwrap();
         let headers = approve(&session).await;
@@ -1089,6 +1308,7 @@ mod contract_tests {
             5555,
             recorder(start.clone()),
             store.clone(),
+            None,
             None,
         )
         .await
@@ -1146,6 +1366,7 @@ mod contract_tests {
                 recorder(start.clone()),
                 store.clone(),
                 store.load().unwrap(),
+                None,
             )
         };
         session.close().await;
