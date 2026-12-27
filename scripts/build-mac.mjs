@@ -15,6 +15,8 @@ const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: root, stdio: 'inher
 
 // Finish the local bundle before signing it. No second application, downloaded code,
 // shell resolution or development server is needed on the destination machine.
+// Tauri invokes Cargo in src-tauri. Keep relative overrides rooted at this workspace.
+process.env.CARGO_TARGET_DIR = targetDir;
 process.env.CARGO_PROFILE_RELEASE_STRIP ??= 'none';
 run(
   'npm',

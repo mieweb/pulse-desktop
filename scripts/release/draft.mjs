@@ -17,6 +17,20 @@ const refs = execFileSync(
   { encoding: 'utf8' },
 );
 verifyTag(refs, target);
+// gh release create can leave a partial draft if the upload fails. Include drafts in
+// the authenticated lookup and refuse to create a duplicate or replace any assets.
+const releases = execFileSync(
+  'gh',
+  [
+    'api',
+    '--paginate',
+    'repos/' + repo + '/releases?per_page=100',
+    '--jq',
+    '.[] | select(.tag_name == "' + tag + '") | .html_url',
+  ],
+  { encoding: 'utf8' },
+).trim();
+if (releases) throw new Error('Review the existing release before retrying: ' + releases);
 const directory = 'target/release-assets';
 const files = ['arm64', 'x64'].map(dmgName);
 const checksums = [];

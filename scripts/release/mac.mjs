@@ -1,6 +1,6 @@
 // Only package the final unified app. The Tauri app before integration lacks My Devices.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { config, defaultApp, dmgName, targetDir, version } from './config.mjs';
 import { signApp } from './sign-mac.mjs';
@@ -36,6 +36,8 @@ function verify(bundle) {
     plist('CFBundleVersion') !== config.bundle.macOS.bundleVersion
   )
     throw new Error('Unexpected bundle identifier or version.');
+  const service = statSync(join(contents, 'Resources/service.cjs'));
+  if (!service.isFile() || !service.size) throw new Error('Missing Pulse service in the app.');
   for (const binary of [
     'MacOS/' + plist('CFBundleExecutable'),
     'Frameworks/PulseShared.dylib',

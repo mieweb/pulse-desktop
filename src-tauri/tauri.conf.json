@@ -32,6 +32,9 @@
       "signingIdentity": "Developer ID Application: Medical Informatics Engineering, Inc. (X5873NL7XM)",
       "entitlements": "entitlements.plist"
     },
+    "windows": {
+      "wix": { "version": "0.1.0" }
+    },
     "targets": "all",
     "icon": [
       "icons/32x32.png",

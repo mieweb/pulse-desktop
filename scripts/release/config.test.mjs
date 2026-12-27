@@ -9,6 +9,7 @@ test('builds the release from main or its matching tag and pinned source only', 
   assert.throws(() => validateRelease('refs/heads/feature', revision));
   assert.throws(() => validateRelease('refs/heads/main', 'main'));
   assert.throws(() => validateRelease('refs/heads/main', '0'.repeat(40)));
+  assert.equal(config.bundle.windows.wix.version, version.split('-')[0]);
   assert.match(config.bundle.macOS.bundleVersion, /^[1-9]\d*$/);
 });
 

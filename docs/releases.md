@@ -8,7 +8,8 @@ Pulses and their helpers. An ordinary Tauri disk image omits the integration ste
 
 1. Set the semantic version in [tauri.conf.json](../src-tauri/tauri.conf.json) and increment
    `bundle.macOS.bundleVersion`. Use a suffix such as `-beta.1` or `-rc.1` for a prerelease.
-   The Tauri value controls the distributed app and the asset names.
+   The Tauri value controls the distributed app and the asset names. Keep
+   `bundle.windows.wix.version` on the numeric part for compatibility with MSI builds.
 2. Record the reviewed full commit of [Pulse](https://github.com/mieweb/pulse) in
    [pulse-revision](../scripts/release/pulse-revision). This pins the shared library and
    service. Both lockfiles in Pulse Desktop and the npm lockfile in Pulse must be committed.
@@ -26,6 +27,10 @@ as `APPLE_CERTIFICATE_PASSWORD`. For the Apple notary service use a team API key
 `APPLE_API_ISSUER_ID` and `APPLE_API_KEY_P8_BASE64`. Keep these values out of the repository,
 artifacts and logs. A signing job imports them only on its disposable Mac runner.
 
+Before the first release, configure a repository tag ruleset for `v*` that blocks updates
+and deletions and limits creation to release maintainers. Keep the tag fixed throughout
+review and publication so it continues to identify the signed source.
+
 After merging, rehearse with **Actions → Mac release → Run workflow** on main. This tests
 the ad hoc disk images without signing credentials. To prepare the release, push a matching
 tag such as `v0.1.0-beta.1` at a commit on main. Only matching tags can sign or draft.
@@ -33,7 +38,8 @@ Release ZIPs remain available for 35 days while awaiting approval. Both signed i
 must pass Apple notarization, ticket stapling, Gatekeeper checks and a read-only mount. A
 separate job prepares a **draft** with release notes, both DMGs and `SHA256SUMS.txt`.
 The job never publishes or overwrites an existing release. If a run stops during upload,
-inspect the existing draft and compare checksums before retrying. Never reuse a published tag.
+the job reports the existing draft URL on retry. Compare checksums and finish the upload
+on that draft or remove only an abandoned draft before retrying. Never reuse a published tag.
 
 Before publishing, download the matching image onto a clean Mac of each architecture,
 verify it with `shasum -a 256 -c SHA256SUMS.txt` in the directory containing both images,
