@@ -43,7 +43,7 @@ impl ShutterInput {
 
 enum LocalShutter {
     Idle,
-    Held(ShutterInput, oneshot::Sender<()>),
+    Held(ShutterInput, oneshot::Sender<()>, Option<screen_capture::StopMarker>),
     Finishing,
 }
 
@@ -58,17 +58,28 @@ impl LocalShutter {
             return Err("Finish the current recording first.".into());
         }
         let (stop, released) = oneshot::channel();
-        *self = Self::Held(input, stop);
+        *self = Self::Held(input, stop, None);
         Ok(released)
     }
 
     fn release(&mut self, input: ShutterInput) {
-        if matches!(self, Self::Held(owner, _) if *owner == input) {
-            if let Self::Held(_, stop) = std::mem::replace(self, Self::Finishing) {
+        if matches!(self, Self::Held(owner, ..) if *owner == input) {
+            if let Self::Held(_, stop, marker) = std::mem::replace(self, Self::Finishing) {
+                if let Some(marker) = marker { marker.mark(); }
                 // A release during native startup must survive until the recorder can stop.
                 let _ = stop.send(());
             }
         }
+    }
+}
+
+// A release can precede marker registration. Finishing owns the shutter
+// until this worker returns, so a late marker cannot belong to a newer take.
+#[cfg(windows)]
+pub(crate) fn arm_local_stop(marker: screen_capture::StopMarker) {
+    match &mut *LOCAL_SHUTTER.lock().unwrap() {
+        LocalShutter::Held(_, _, slot) => *slot = Some(marker),
+        _ => marker.mark(),
     }
 }
 
@@ -211,10 +222,16 @@ async fn record_local_take(
         *state.capturer.lock().unwrap() = Some(capturer);
         return Ok(());
     }
-    capturer
+    if !capturer
         .start_recording(region)
         .await
-        .map_err(|e| ("CAPTURE_ERROR", e))?;
+        .map_err(|e| ("CAPTURE_ERROR", e))?
+    {
+        // Cancelled before any media was accepted. Keep the prepared
+        // configuration, but never announce a clip or touch the timeline.
+        *state.capturer.lock().unwrap() = Some(capturer);
+        return Ok(());
+    }
     capturer.attach_frame(&mut take_frame);
     *state.last_activity.lock().unwrap() = Instant::now();
     let elapsed = pressed_at.elapsed();

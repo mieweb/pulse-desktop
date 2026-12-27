@@ -85,8 +85,8 @@ impl ScreenCapturer {
         Ok(())
     }
 
-    /// Start recording the screen with optional region
-    pub async fn start_recording(&mut self, region: Option<SelectedFrame>) -> Result<(), String> {
+    /// Returns false if the shutter was released during Windows initialization.
+    pub async fn start_recording(&mut self, region: Option<SelectedFrame>) -> Result<bool, String> {
         if self.is_recording {
             return Err("Already recording".to_string());
         }
@@ -109,6 +109,11 @@ impl ScreenCapturer {
         }
 
         if let Some(ref mut recorder) = self.recorder {
+            #[cfg(windows)]
+            if !recorder.lock().unwrap().start_with_marker(crate::commands::arm_local_stop)? {
+                return Ok(false);
+            }
+            #[cfg(target_os = "macos")]
             recorder.lock().unwrap().start()
                 .map_err(|e| format!("Failed to start recording: {}", e))?;
 
@@ -121,7 +126,7 @@ impl ScreenCapturer {
             return Err("Recorder not initialized".to_string());
         }
 
-        Ok(())
+        Ok(true)
     }
 
     pub fn attach_frame(&self, frame: &mut crate::frame::TakeFrame) {

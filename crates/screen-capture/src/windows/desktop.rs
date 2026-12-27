@@ -59,6 +59,7 @@ pub(super) struct Bitmap {
     bitmap: HBITMAP,
     old: HGDIOBJ,
     data: *mut std::ffi::c_void,
+    captured: bool,
     width: i32,
     height: i32,
 }
@@ -72,6 +73,7 @@ impl Bitmap {
                 bitmap: HBITMAP::default(),
                 old: HGDIOBJ::default(),
                 data: ptr::null_mut(),
+                captured: false,
                 width: width as i32,
                 height: height as i32,
             };
@@ -147,10 +149,17 @@ impl Bitmap {
             if !GdiFlush().as_bool() {
                 return Err("Windows did not finish copying the frame.".into());
             }
-            Ok(std::slice::from_raw_parts(
-                self.data.cast(),
-                (self.width * self.height * 4) as usize,
-            ))
+            self.captured = true;
+            Ok(self.pixels())
+        }
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        assert!(self.captured, "Capture the surface before reading it");
+        // A successful capture flushed the entire DIB. This borrow prevents
+        // the bitmap from being overwritten or freed during the encoder copy.
+        unsafe {
+            std::slice::from_raw_parts(self.data.cast(), (self.width * self.height * 4) as usize)
         }
     }
 

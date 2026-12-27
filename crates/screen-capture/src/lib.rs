@@ -271,6 +271,20 @@ impl Recorder {
         Ok(())
     }
     
+    /// Arm the local shutter before blocking on Windows native initialization.
+    /// A cancelled startup stays idle and may be retried with a fresh marker.
+    #[cfg(windows)]
+    pub fn start_with_marker(&mut self, arm: impl FnOnce(StopMarker)) -> Result<bool, String> {
+        if self.state != RecordingState::Idle {
+            return Err("Recorder is already running".into());
+        }
+        let started = self.native.start_with_marker(arm)?;
+        if started {
+            self.state = RecordingState::Recording;
+        }
+        Ok(started)
+    }
+
     /// Pan a running recording on a blocking worker. The origin is in
     /// display-local units. Keep the same display, width and height throughout
     /// the take, and only publish the new position once this returns success.

@@ -91,18 +91,26 @@ impl NativeRecorder {
     }
 
     pub fn start(&mut self) -> Result<(), String> {
+        self.start_with_marker(|_| {}).map(|_| ())
+    }
+
+    pub fn start_with_marker(&mut self, arm: impl FnOnce(StopMarker)) -> Result<bool, String> {
         if self.session.is_some() {
             return Err("Already recording.".into());
         }
         let config = self.config.clone();
         let region = config.region.unwrap_or_else(desktop::primary);
-        desktop::validate(config.display_id.unwrap_or(0), region)?;
         let (wake, receive) = mpsc::channel();
         let control = Arc::new(Control {
             region: Mutex::new(region),
             stop: OnceLock::new(),
             wake,
         });
+        arm(StopMarker(control.clone()));
+        if control.stop.get().is_some() {
+            return Ok(false);
+        }
+        desktop::validate(config.display_id.unwrap_or(0), region)?;
         let run = control.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -110,10 +118,12 @@ impl NativeRecorder {
             .spawn(move || record(config, region, run, receive, ready))
             .map_err(|e| e.to_string())?;
         let Ok(started) = started.recv() else {
-            return Err(worker
-                .join()
-                .ok()
-                .and_then(Result::err)
+            let result = worker.join().map_err(|_| "Windows capture failed.")?;
+            if control.stop.get().is_some() {
+                return Ok(false);
+            }
+            return Err(result
+                .err()
                 .unwrap_or_else(|| "The Windows recorder could not start.".into()));
         };
         self.session = Some(Session {
@@ -121,7 +131,7 @@ impl NativeRecorder {
             control,
             worker,
         });
-        Ok(())
+        Ok(true)
     }
 
     pub fn pan_to(&mut self, display: u32, region: CaptureRegion) -> Result<(), String> {
@@ -178,64 +188,177 @@ fn record(
     let _media = movie::Foundation::start()
         .map_err(|e| format!("Install Windows Media Foundation to record: {e}"))?;
     let (width, height) = desktop::output_size(region);
-    let mut desktop = desktop::Bitmap::new(width, height).map_err(|e| e.to_string())?;
+    let mut current = desktop::Bitmap::new(width, height).map_err(|e| e.to_string())?;
+    let mut next = desktop::Bitmap::new(width, height).map_err(|e| e.to_string())?;
+    control.check_held()?;
     let mut audio = match config.audio_source() {
         AudioSource::Off => None,
         source => Some(audio::Input::new(source, config.microphone_device_id.as_deref())
             .map_err(|e| format!("Can't open the selected audio input. Check microphone access or choose mute. {e}"))?),
     };
+    control.check_held()?;
     let writer = movie::Writer::new(&config, width, height)
         .map_err(|e| format!("Could not create an H.264 recording in the project folder: {e}"))?;
     let frame_time = Duration::from_secs_f64(1.0 / config.fps as f64);
-    let mut pixels = desktop.capture(region, config.capture_cursor)?;
-    if let Some(input) = &mut audio {
-        input
-            .start()
-            .map_err(|e| format!("Could not start audio: {e}"))?;
-    }
-    let start = Instant::now();
+    let start = control.start_sources(
+        || current.capture(region, config.capture_cursor).map(|_| ()),
+        || {
+            if let Some(input) = &mut audio {
+                input
+                    .start()
+                    .map_err(|e| format!("Could not start audio: {e}"))?;
+            }
+            Ok(())
+        },
+    )?;
     ready
         .send(start)
         .map_err(|_| "The recording was cancelled.")?;
     let mut frame_start = Duration::ZERO;
     loop {
-        // Hold one frame until its end is known. Encoding delays skip frames rather
-        // than compressing time or shortening a static screen recording.
         let wait = (frame_start + frame_time).saturating_sub(start.elapsed());
         let _ = wake.recv_timeout(wait);
-        let stop = control.stop.get().copied();
-        let end = stop
-            .unwrap_or_else(Instant::now)
-            .duration_since(start)
-            .max(Duration::from_millis(1));
+        // Sample first. Even if the last encode stalled, the new image only
+        // becomes visible at its own capture time. Keep the prior image until then.
+        let (at, finished) = control.boundary(|| {
+            let region = *control.region.lock().unwrap();
+            next.capture(region, config.capture_cursor)?;
+            Ok(Instant::now())
+        })?;
+        let end = at.duration_since(start).max(Duration::from_millis(1));
         writer
-            .video(pixels, frame_start, end)
+            .video(current.pixels(), frame_start, end)
             .map_err(|e| format!("Could not write video: {e}"))?;
-        // A stop can arrive while the encoder is busy. Extend only the last
-        // known frame to that instant, without sampling the desktop again.
-        let stop = control.stop.get().copied();
-        let release = stop
-            .map(|at| at.duration_since(start))
-            .unwrap_or(end)
-            .max(end);
-        if release > end {
-            writer
-                .video(pixels, end, release)
-                .map_err(|e| format!("Could not finish video: {e}"))?;
-        }
         if let Some(input) = &mut audio {
             input
-                .write(&writer, release, stop.is_some())
+                .write(&writer, end, finished)
                 .map_err(|e| format!("Could not write audio: {e}"))?;
         }
-        if stop.is_some() {
+        if finished {
             writer
                 .finish()
                 .map_err(|e| format!("Could not finalize the MP4: {e}"))?;
-            return Ok(release.as_secs_f64());
+            return Ok(end.as_secs_f64());
         }
         frame_start = end;
-        let region = *control.region.lock().unwrap();
-        pixels = desktop.capture(region, config.capture_cursor)?;
+        std::mem::swap(&mut current, &mut next);
+    }
+}
+
+impl Control {
+    fn check_held(&self) -> Result<(), String> {
+        if self.stop.get().is_some() {
+            return Err("The shutter was released before recording started.".into());
+        }
+        Ok(())
+    }
+
+    fn start_sources(
+        &self,
+        capture: impl FnOnce() -> Result<(), String>,
+        audio: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Instant, String> {
+        self.check_held()?;
+        capture()?;
+        self.check_held()?;
+        let start = Instant::now();
+        audio()?;
+        self.check_held()?;
+        Ok(start)
+    }
+
+    fn boundary(
+        &self,
+        capture: impl FnOnce() -> Result<Instant, String>,
+    ) -> Result<(Instant, bool), String> {
+        if let Some(stop) = self.stop.get() {
+            return Ok((*stop, true));
+        }
+        let captured = capture();
+        // A release during the copy discards that image. It never belongs in
+        // this take, even if the desktop read itself reported an error.
+        match self.stop.get() {
+            Some(stop) => Ok((*stop, true)),
+            None => Ok((captured?, false)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn control() -> Arc<Control> {
+        Arc::new(Control {
+            region: Mutex::new(CaptureRegion {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 180,
+            }),
+            stop: OnceLock::new(),
+            wake: mpsc::channel().0,
+        })
+    }
+
+    #[test]
+    fn early_release_leaves_recorder_idle_and_creates_no_file() {
+        let path = std::env::temp_dir().join(format!("pulse-cancel-{}.mp4", std::process::id()));
+        let mut recorder = crate::Recorder::new(RecordingConfig {
+            output_path: path.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        for _ in 0..2 {
+            assert!(!recorder.start_with_marker(|marker| marker.mark()).unwrap());
+            assert_eq!(recorder.state(), crate::RecordingState::Idle);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn cancellation_during_initialization_skips_capture_and_audio() {
+        let run = control();
+        let release = StopMarker(run.clone());
+        release.mark(); // release while the encoder is opening
+        assert!(run
+            .start_sources(|| panic!("late frame"), || panic!("late audio"))
+            .is_err());
+
+        let run = control();
+        assert!(run
+            .start_sources(
+                || {
+                    StopMarker(run.clone()).mark(); // release while copying the first frame
+                    Ok(())
+                },
+                || panic!("late audio")
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn encoder_delay_extends_the_previous_frame_and_release_discards_late_images() {
+        let run = control();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (begin, _) = run.boundary(|| Ok(at(33))).unwrap();
+        // A 100 ms encoder stall and 5 ms copy delay the following image.
+        let (end, finished) = run.boundary(|| Ok(at(138))).unwrap();
+        assert!(!finished);
+        assert_eq!(end - begin, Duration::from_millis(105));
+        assert_eq!(end, at(138));
+        assert_eq!(
+            run.boundary(|| {
+                run.stop.set(at(146)).unwrap();
+                Ok(at(150))
+            })
+            .unwrap(),
+            (at(146), true)
+        );
+        assert_eq!(
+            run.boundary(|| panic!("capture after release")).unwrap(),
+            (at(146), true)
+        );
     }
 }

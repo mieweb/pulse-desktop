@@ -28,17 +28,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut recorder = Recorder::new(config)?;
-    
+
     // Start recording
     recorder.start()?;
-    
+
     // Record for 5 seconds
     std::thread::sleep(std::time::Duration::from_secs(5));
-    
+
     // Stop and save
     let output_path = recorder.stop()?;
     println!("Recording saved to: {:?}", output_path);
-    
+
     Ok(())
 }
 ```
@@ -117,6 +117,7 @@ blue pixels outside the crop and blank edges caused by incorrect scaling.
 ## Platform Requirements
 
 ### macOS
+
 - macOS 12.3+ for recording, macOS 14+ for portrait preview
 - Screen Recording permission granted
 
@@ -127,8 +128,13 @@ desktop. Windows N editions need the Media Feature Pack. A Windows build uses th
 Rust toolchain and Windows SDK. The recorder uses the primary display only. Display ID
 zero selects that monitor. Pass physical pixels measured from its top left.
 
-A take runs on one COM worker. GDI copies the selected rectangle and the cursor into a
-reusable bitmap. The Media Foundation sink encodes H.264 and optional AAC, using hardware
+A take runs on one COM worker. The local shutter arms a stop marker before the worker
+initializes audio and the encoder. Releasing during startup cancels the take without
+publishing a file. GDI alternates between two reusable bitmaps. Each new frame gets its
+actual capture time so an encoder stall extends the previous image. A release during a
+copy discards the unfinished frame.
+
+The Media Foundation sink encodes H.264 and optional AAC, using hardware
 transforms when available. The crop moves during recording while its size stays fixed.
 The encoder rounds dimensions to even pixels and scales down to fit 3840 × 2160. The
 selected area must be at least 16 × 16. Pulse writes a temporary `.writing` file next to
@@ -142,7 +148,8 @@ device. The independent preview produces a 270 × 480 JPEG in memory without aud
 
 Run `cargo test --workspace --locked` from the repository root on Windows. The native
 tests encode synthetic frames and PCM, decode both streams, check preview JPEG output
-and exercise pan bounds without opening a desktop or an audio device.
+and exercise pan bounds. They also simulate early release, cancellation between the first
+frame and microphone start, and a delayed encoder. No test records the desktop or microphone.
 
 Before shipping, use a test account with a blank desktop and generated test content.
 Check that the selected area, the preview and the saved movie agree at 100% and 150%
