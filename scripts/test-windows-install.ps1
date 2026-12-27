@@ -20,20 +20,37 @@ $state = ($reply[0] | ConvertFrom-Json).deviceState
 if ($state.phase -ne 'idle' -or $state.error -or $state.devices.Count) {
     throw 'Installed device service could not open a fresh profile.'
 }
-$process = Start-Process "$folder/pulse-desktop.exe" -PassThru
+# WebView2 may create a window before the app's setup callback starts the helper.
+# Keep checking the installed child until startup has completed, then verify it stays up.
+$log = Join-Path $profileDir 'startup.log'
+$err = Join-Path $profileDir 'startup.err'
+$expected = [IO.Path]::GetFullPath((Join-Path $folder 'windows-devices\node.exe'))
+$process = Start-Process "$folder/pulse-desktop.exe" -PassThru -RedirectStandardOutput $log -RedirectStandardError $err
 try {
-    for ($i = 0; $i -lt 30; $i++) {
+    $started = $false
+    for ($i = 0; $i -lt 45; $i++) {
         $process.Refresh()
-        if ($process.HasExited) { throw 'Pulse exited during startup.' }
-        if ($process.MainWindowHandle -ne 0) { break }
+        if ($process.HasExited) { throw "Pulse exited during startup ($($process.ExitCode))." }
+        if ($process.MainWindowHandle -ne 0) {
+            $helper = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($process.Id) AND Name='node.exe'"
+            if ($helper -and $helper.ExecutablePath) {
+                $actual = $helper.ExecutablePath -replace '^\\\\\?\\', ''
+                if ($actual -ne $expected) { throw "Unexpected helper path $actual" }
+                if (Select-String -Quiet -SimpleMatch 'My Devices ready' -Path $log) {
+                    $started = $true
+                    break
+                }
+            }
+        }
         Start-Sleep -Seconds 1
     }
-    if ($process.MainWindowHandle -eq 0) { throw 'Pulse never opened its window.' }
+    if (!$started) { throw 'Pulse never opened its window with a ready My Devices helper.' }
     Start-Sleep -Seconds 3
-    $helper = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($process.Id) AND Name='node.exe'"
-    if ($helper.ExecutablePath -ne "$folder\windows-devices\node.exe") {
+    if ($process.HasExited -or !(Get-Process -Id $helper.ProcessId -ErrorAction SilentlyContinue)) {
         throw 'Pulse did not keep the bundled My Devices helper running.'
     }
+    Write-Host 'Installed Pulse opened a window and received state from its bundled My Devices helper.'
 } finally {
     if (!$process.HasExited) { Stop-Process -Id $process.Id }
+    Get-Content -LiteralPath $log, $err | Select-String -SimpleMatch 'My Devices', 'panicked at', 'global shortcut'
 }

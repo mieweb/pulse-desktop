@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs::File,
+    path::Path,
     process::Stdio,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -14,7 +15,7 @@ use std::{
 use tauri::{AppHandle, Manager};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    process::Command,
+    process::{Child, Command},
     sync::mpsc,
 };
 
@@ -116,6 +117,7 @@ pub fn devices_action(action: Action) -> Result<(), String> {
 }
 
 pub fn start(app: AppHandle) {
+    log::info!("My Devices starting");
     let (tx, rx) = mpsc::channel(16);
     let lease = Arc::new(OnceLock::new());
     let worker_lease = lease.clone();
@@ -123,6 +125,7 @@ pub fn start(app: AppHandle) {
         let result = serve(app, rx, &worker_lease).await;
         remote::close_linked(None, false).await;
         if let Err(error) = result {
+            log::warn!("My Devices offline: {error}");
             LATEST.lock().unwrap().replace(Snapshot {
                 devices: vec![],
                 phase: "offline".into(),
@@ -172,6 +175,30 @@ async fn send(input: &mut (impl AsyncWrite + Unpin), frame: Value) -> Result<(),
     input.write_all(&bytes).await.map_err(|_| OFFLINE.into())
 }
 
+fn launch_helper(resources: &Path) -> Result<Child, String> {
+    Command::new(resources.join("node.exe"))
+        // Tauri canonicalizes the executable path to Windows verbatim form.
+        // Resolve the entry point in the trusted resource directory, independent
+        // of the caller's working directory and Node's CLI path normalization.
+        .current_dir(resources)
+        .arg("devices.cjs")
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .env_clear()
+        .env("SystemRoot", std::env::var_os("SystemRoot").ok_or(OFFLINE)?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            log::warn!(
+                "My Devices launch failed (OS code {:?})",
+                error.raw_os_error()
+            );
+            "Unable to start My Devices. Check the Pulse Desktop installation.".into()
+        })
+}
+
 async fn serve(
     app: AppHandle,
     commands: mpsc::Receiver<Action>,
@@ -189,17 +216,8 @@ async fn serve(
         .join("My Devices");
     let (lock, key) = storage::initialize(&root)?;
     lease.set(lock).map_err(|_| OFFLINE)?;
-    let mut child = Command::new(resources.join("node.exe"))
-        .arg(resources.join("devices.cjs"))
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .env_clear()
-        .env("SystemRoot", std::env::var_os("SystemRoot").ok_or(OFFLINE)?)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "Unable to start My Devices. Check the Pulse Desktop installation.")?;
+    let mut child = launch_helper(&resources)?;
+    log::info!("My Devices helper started");
     let input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     let result = exchange(
@@ -212,6 +230,9 @@ async fn serve(
     .await;
     if result.is_err() {
         let _ = child.kill().await;
+        if let Ok(Some(status)) = child.try_wait() {
+            log::warn!("My Devices pipe closed (process status {status})");
+        }
         return result;
     }
     if child.wait().await.map_err(|_| OFFLINE)?.success() {
@@ -256,6 +277,7 @@ async fn exchange<F: std::future::Future<Output = Option<Value>>>(
     let mut input = Some(writer);
     let mut output = BufReader::new(reader).lines();
     let mut refresh = tokio::time::interval(Duration::from_secs(5));
+    let mut ready = false;
     loop {
         tokio::select! {
             line = output.next_line() => {
@@ -263,7 +285,13 @@ async fn exchange<F: std::future::Future<Output = Option<Value>>>(
                     return if input.is_none() { Ok(()) } else { Err(OFFLINE.into()) };
                 };
                 match serde_json::from_str::<Message>(&line).map_err(|_| OFFLINE)? {
-                    Message::DeviceState(snapshot) => { LATEST.lock().unwrap().replace(snapshot); }
+                    Message::DeviceState(snapshot) => {
+                        if !ready && snapshot.error.is_none() {
+                            ready = true;
+                            log::info!("My Devices ready");
+                        }
+                        LATEST.lock().unwrap().replace(snapshot);
+                    }
                     Message::DeviceRemote(Control::Open { .. }) if commands.is_closed() => continue,
                     Message::DeviceRemote(event) => {
                         if let Some(reply) = control(event).await {
@@ -292,6 +320,41 @@ async fn exchange<F: std::future::Future<Output = Option<Value>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bundled_helper_opens_a_fresh_windows_profile_on_private_pipes() {
+        let resources = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/windows-devices")
+            .canonicalize()
+            .expect("Run node scripts/windows-devices/build.mjs ../pulse before Windows tests");
+        let root = std::env::temp_dir().join(format!("Pulse test {}", uuid::Uuid::new_v4()));
+        let (lock, key) = storage::initialize(&root).unwrap();
+        let mut child = launch_helper(&resources).unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            send(&mut input, json!({"root":root,"key":key,"networks":[]}))
+                .await
+                .unwrap();
+            let line = output
+                .next_line()
+                .await
+                .unwrap()
+                .expect("Missing initial state");
+            let Message::DeviceState(snapshot) = serde_json::from_str(&line).unwrap() else {
+                panic!("Expected initial state");
+            };
+            assert!(snapshot.error.is_none() && snapshot.devices.is_empty());
+            assert_eq!(snapshot.phase, "idle");
+            drop(input);
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await
+        .unwrap();
+        drop(lock);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn shutdown_flushes_actions_and_processes_final_revocations_without_granting_access() {

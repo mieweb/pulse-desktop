@@ -22,6 +22,12 @@ jobs:
     timeout-minutes: 55
     env:
       CARGO_TERM_COLOR: never
+      CARGO_CACHE_PATHS: |
+        ~/.cargo/registry
+        ~/.cargo/git
+        target/release/deps
+        target/release/build
+        target/release/.fingerprint
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,14 +44,10 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: cargo-cache
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/release/deps
-            target/release/build
-            target/release/.fingerprint
+          path: ${{ env.CARGO_CACHE_PATHS }}
           key: windows-x64-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
           restore-keys: |
             windows-x64-${{ hashFiles('Cargo.lock') }}-
@@ -59,6 +61,7 @@ jobs:
           node --test scripts/windows-devices/service.test.mjs
           npm run build
       - name: Exercise recording state, frame geometry and device storage
+        id: native
         run: cargo test --locked --release -p pulse-desktop
       - name: Build the NSIS test installer
         run: ./scripts/build-windows.ps1 -TestBuild
@@ -72,3 +75,8 @@ jobs:
             target/windows-test/*-setup.exe.sha256
           if-no-files-found: error
           retention-days: 5
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' && steps.native.outcome == 'success' }}
+        with:
+          path: ${{ env.CARGO_CACHE_PATHS }}
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

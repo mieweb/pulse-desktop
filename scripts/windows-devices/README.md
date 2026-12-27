@@ -26,6 +26,10 @@ node scripts/windows-devices/build.mjs ../pulse
 node --test scripts/windows-devices/service.test.mjs
 ```
 
+Build the helper before running the Windows desktop Rust tests. They start the bundled
+service with the same private pipes and restricted environment as the installed app,
+then open a temporary profile and wait for a successful initial state.
+
 The Tauri Windows bundle includes the generated helper, Node and third-party notices.
 The helper reuses Pulse's DeviceLinks, introduction and display access state machines.
 Discovery advertises a short-lived offer. Both clients must approve the same code and
