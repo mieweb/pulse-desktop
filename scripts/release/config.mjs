@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 
 export const root = fileURLToPath(new URL('../../', import.meta.url));
+export const targetDir = resolve(root, process.env.CARGO_TARGET_DIR || 'target');
+export const defaultApp = resolve(targetDir, 'release/bundle/macos/Pulse Desktop.app');
 export const config = JSON.parse(
   readFileSync(new URL('../../src-tauri/tauri.conf.json', import.meta.url)),
 );
@@ -20,4 +23,20 @@ export function validateRelease(ref, sha) {
 export function dmgName(arch) {
   if (!['arm64', 'x64'].includes(arch)) throw new Error('Unsupported Mac architecture');
   return `Pulse-Desktop-${version}-mac-${arch}.dmg`;
+}
+
+// ls-remote emits a second peeled entry for an annotated tag.
+export function verifyTag(refs, expected) {
+  const tags = new Map(
+    refs
+      .trim()
+      .split('\n')
+      .map((line) => {
+        const [sha, name] = line.split('\t');
+        return [name, sha];
+      }),
+  );
+  const ref = 'refs/tags/' + tag;
+  if (!/^[a-f0-9]{40}$/.test(expected) || (tags.get(ref + '^{}') ?? tags.get(ref)) !== expected)
+    throw new Error('The release tag must point to this exact desktop commit.');
 }

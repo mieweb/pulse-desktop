@@ -1,17 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { signApp } from './release/sign-mac.mjs';
-import { fileURLToPath } from 'node:url';
+import { config, root, targetDir, version } from './release/config.mjs';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
 const pulse = resolve(process.argv[2] || join(root, '../pulse'));
 const builder = join(pulse, 'scripts/nearby-mac/build.mjs');
 if (process.platform !== 'darwin' || !existsSync(join(dirname(builder), 'Devices.swift'))) {
   throw new Error('On a Mac, pass the path to a Pulse checkout with My Devices support.');
 }
 if (Number(process.versions.node.split('.')[0]) !== 24) throw new Error('Use Node 24.');
-const config = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
 const identity = process.env.APPLE_SIGNING_IDENTITY || config.bundle.macOS.signingIdentity;
 const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: root, stdio: 'inherit' });
 
@@ -31,8 +29,7 @@ run(
   '--',
   '--locked',
 );
-const target = resolve(root, process.env.CARGO_TARGET_DIR || 'target');
-const output = join(target, 'release/bundle/macos');
+const output = join(targetDir, 'release/bundle/macos');
 const temp = mkdtempSync(join(output, 'integrating-'));
 const app = join(temp, 'Pulse Desktop.app');
 const final = join(output, 'Pulse Desktop.app');
@@ -56,6 +53,10 @@ try {
     'Pulse Desktop',
     join(contents, 'Info.plist'),
   );
+  // Keep the Tauri runtime on the full prerelease channel. Finder needs three integers.
+  const plist = join(contents, 'Info.plist');
+  run('plutil', '-replace', 'CFBundleShortVersionString', '-string', version.split('-')[0], plist);
+  run('plutil', '-insert', 'PulseReleaseVersion', '-string', version, plist);
   signApp(app, identity);
   // A failed build must leave the last good test bundle intact.
   if (existsSync(final)) renameSync(final, join(temp, 'previous.app'));

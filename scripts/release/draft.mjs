@@ -3,12 +3,20 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { dmgName, revision, tag, validateRelease, version } from './config.mjs';
+import { dmgName, revision, tag, validateRelease, verifyTag, version } from './config.mjs';
 
 validateRelease(process.env.GITHUB_REF, revision);
 const repo = 'mieweb/pulse-desktop';
 const target = process.env.GITHUB_SHA;
 if (!/^[a-f0-9]{40}$/.test(target)) throw new Error('Expected a desktop commit.');
+const ref = 'refs/tags/' + tag;
+if (process.env.GITHUB_REF !== ref) throw new Error('Drafts require a matching release tag.');
+const refs = execFileSync(
+  'git',
+  ['ls-remote', '--tags', 'https://github.com/' + repo + '.git', ref, ref + '^{}'],
+  { encoding: 'utf8' },
+);
+verifyTag(refs, target);
 const directory = 'target/release-assets';
 const files = ['arm64', 'x64'].map(dmgName);
 const checksums = [];
@@ -35,8 +43,7 @@ execFileSync(
     tag,
     '--repo',
     repo,
-    '--target',
-    target,
+    '--verify-tag',
     '--draft',
     '--title',
     'Pulse Desktop ' + version,
@@ -44,7 +51,6 @@ execFileSync(
     '--notes',
     notes,
     ...(version.includes('-') ? ['--prerelease'] : []),
-    ...(process.env.GITHUB_REF.startsWith('refs/tags/') ? ['--verify-tag'] : []),
     ...[...files, 'SHA256SUMS.txt'].map((name) => join(directory, name)),
   ],
   { stdio: 'inherit' },

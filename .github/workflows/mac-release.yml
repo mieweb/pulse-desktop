@@ -54,16 +54,17 @@ jobs:
           npm ci --prefix pulse
           npm run build:mac -- pulse
           node scripts/check-mac.mjs pulse
+          node scripts/release/mac.mjs --check
           ditto -c -k --keepParent "target/release/bundle/macos/Pulse Desktop.app" "test-${{ matrix.arch }}.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: checked-mac-${{ matrix.arch }}
           path: test-*.zip
-          retention-days: 5
+          retention-days: ${{ github.event_name == 'pull_request' && 5 || 35 }}
           if-no-files-found: error
 
   sign:
-    if: github.event_name != 'pull_request' && github.repository == 'mieweb/pulse-desktop'
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'mieweb/pulse-desktop' && github.event_name != 'pull_request'
     needs: build
     environment: desktop-release
     strategy:
