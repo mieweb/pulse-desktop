@@ -5,13 +5,15 @@ Use the primary display. Pulse records the desktop, including any visible sensit
 inside the selected frame. Keep the Windows session unlocked during recording.
 
 1. Choose a project. Hold the shutter or **Ctrl+Shift+R**, then release to save a separate MP4
-   under **Videos → PushToHold**. Repeat to add more clips. Use **Start hands-free** when you
-   want the mouse free. Choose **Stop and save** when finished. Releasing before capture
+   under **Videos → PushToHold**. Repeat to add more clips. Releasing before capture
    starts cancels the take without adding a clip.
 2. Open **Full screen** to select a portrait, landscape or custom frame. Drag the border or
    grip to move it. With Pulse focused, use **Ctrl+Alt** and an arrow key. The blue outline
    turns red during recording. Close any open settings dialog before using the keyboard
-   shortcut. Choose a different size between takes.
+   shortcut. For a selected area, use **Start hands-free** to pan with the mouse, then
+   choose **Stop and save**. For the full screen, hold the shutter or use the shortcut.
+   Choose a different size between takes. If a very narrow frame would scale below 16
+   pixels on either side, choose a wider or taller area.
 3. In **Audio settings**, choose a microphone, system audio or mute. System audio can include
    apps outside the selected region. Enable Windows microphone access if prompted.
 4. [Link a phone or tablet](../../scripts/windows-devices/README.md) in **My Devices**.

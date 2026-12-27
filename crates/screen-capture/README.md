@@ -137,7 +137,7 @@ copy discards the unfinished frame.
 The Media Foundation sink encodes H.264 and optional AAC, using hardware
 transforms when available. The crop moves during recording while its size stays fixed.
 The encoder rounds dimensions to even pixels and scales down to fit 3840 × 2160. The
-selected area must be at least 16 × 16. Pulse writes a temporary `.writing` file next to
+scaled frame must be at least 16 × 16. Pulse writes a temporary `.writing` file next to
 the destination and publishes it only after finalization. If the destination was claimed
 in the meantime, the error includes the recovery path for the finished movie.
 

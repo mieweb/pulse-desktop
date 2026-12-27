@@ -197,7 +197,7 @@ fn record(
     let _com = Apartment::open()?;
     let _media = movie::Foundation::start()
         .map_err(|e| format!("Install Windows Media Foundation to record: {e}"))?;
-    let (width, height) = desktop::output_size(region);
+    let (width, height) = desktop::output_size(region)?;
     let mut current = desktop::Bitmap::new(width, height).map_err(|e| e.to_string())?;
     let mut next = desktop::Bitmap::new(width, height).map_err(|e| e.to_string())?;
     control.check_held()?;

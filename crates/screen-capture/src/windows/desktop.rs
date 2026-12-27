@@ -43,14 +43,19 @@ pub(super) fn validate(display: u32, region: CaptureRegion) -> std::result::Resu
     Ok(())
 }
 
-pub(super) fn output_size(region: CaptureRegion) -> (u32, u32) {
+pub(super) fn output_size(region: CaptureRegion) -> std::result::Result<(u32, u32), String> {
     // Bound the software H.264 encoder workload to UHD. Preserve the complete
     // selected crop, even when the source has an odd number of pixels.
     let scale = 1.0_f64
         .min(3840.0 / region.width as f64)
         .min(2160.0 / region.height as f64);
-    let even = |n| (((n as f64 * scale).round() as u32) & !1).max(16);
-    (even(region.width), even(region.height))
+    let even = |n| ((n as f64 * scale).round() as u32) & !1;
+    let (width, height) = (even(region.width), even(region.height));
+    // Clamping just one dimension would stretch a thin selection on large displays.
+    if width < 16 || height < 16 {
+        return Err("Choose a larger recording area. The scaled frame is too narrow.".into());
+    }
+    Ok((width, height))
 }
 
 pub(super) struct Bitmap {
@@ -301,7 +306,7 @@ mod tests {
                 height: 1281,
                 ..bounds
             }),
-            (720, 1280)
+            Ok((720, 1280))
         );
         assert_eq!(
             output_size(CaptureRegion {
@@ -309,8 +314,24 @@ mod tests {
                 height: 4320,
                 ..bounds
             }),
-            (3840, 2160)
+            Ok((3840, 2160))
         );
+    }
+
+    #[test]
+    fn narrow_crops_are_never_stretched_to_the_encoder_minimum() {
+        let size = |width, height| {
+            output_size(CaptureRegion {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            })
+        };
+        assert_eq!(size(32, 4320), Ok((16, 2160)));
+        assert_eq!(size(7680, 32), Ok((3840, 16)));
+        assert!(size(22, 4320).is_err());
+        assert!(size(7680, 22).is_err());
     }
 
     #[test]
