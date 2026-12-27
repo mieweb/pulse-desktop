@@ -62,6 +62,8 @@ fixture with sample projects and simulated native responses.
 
 ## Build and run on Mac
 
+For signed disk images and the GitHub release draft, see [Mac releases](docs/releases.md).
+
 Install Xcode Command Line Tools, Node 24 with npm, Deno 2, and stable Rust. The production build
 uses the Xcode macOS SDK and the native ScreenCaptureKit and AVFoundation frameworks. The packaged
 Mac app uses the Developer ID Application identity for team `X5873NL7XM` in

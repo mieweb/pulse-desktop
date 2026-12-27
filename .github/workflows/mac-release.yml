@@ -1,0 +1,121 @@
+name: Mac release
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-26, arch: arm64 }
+          - { runner: macos-26-intel, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - name: Check release inputs
+        id: pin
+        run: |
+          node --test scripts/release/config.test.mjs
+          echo "revision=$(cat scripts/release/pulse-revision)" >> "$GITHUB_OUTPUT"
+          test "$(node -p process.arch)" = "${{ matrix.arch }}"
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            git merge-base --is-ancestor HEAD origin/main
+            node --input-type=module -e "import { revision, validateRelease } from './scripts/release/config.mjs'; validateRelease(process.env.GITHUB_REF, revision)"
+          fi
+      - uses: actions/checkout@v4
+        with:
+          repository: mieweb/pulse
+          ref: ${{ steps.pin.outputs.revision }}
+          path: pulse
+          persist-credentials: false
+      - name: Assemble and test the unified app without release credentials
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+        run: |
+          test "$(git -C pulse rev-parse HEAD)" = "$(cat scripts/release/pulse-revision)"
+          npm ci
+          npm ci --prefix pulse
+          npm run build:mac -- pulse
+          node scripts/check-mac.mjs pulse
+          ditto -c -k --keepParent "target/release/bundle/macos/Pulse Desktop.app" "test-${{ matrix.arch }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checked-mac-${{ matrix.arch }}
+          path: test-*.zip
+          retention-days: 5
+          if-no-files-found: error
+
+  sign:
+    if: github.event_name != 'pull_request' && github.repository == 'mieweb/pulse-desktop'
+    needs: build
+    environment: desktop-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-26, arch: arm64 }
+          - { runner: macos-26-intel, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: checked-mac-${{ matrix.arch }}
+      - run: ditto -x -k "test-${{ matrix.arch }}.zip" target/release/bundle/macos
+      - name: Sign, notarize, staple and check the mounted installer
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash scripts/release/ci-sign-mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-mac-${{ matrix.arch }}
+          path: target/release-assets/*.dmg
+          if-no-files-found: error
+
+  draft:
+    runs-on: ubuntu-latest
+    needs: sign
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: signed-mac-*
+          merge-multiple: true
+          path: target/release-assets
+      - run: node scripts/release/draft.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}

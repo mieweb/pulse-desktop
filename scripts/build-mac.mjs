@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { signApp } from './release/sign-mac.mjs';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -27,6 +28,8 @@ run(
   'app',
   '--config',
   JSON.stringify({ bundle: { macOS: { signingIdentity: '-' } } }),
+  '--',
+  '--locked',
 );
 const target = resolve(root, process.env.CARGO_TARGET_DIR || 'target');
 const output = join(target, 'release/bundle/macos');
@@ -34,15 +37,9 @@ const temp = mkdtempSync(join(output, 'integrating-'));
 const app = join(temp, 'Pulse Desktop.app');
 const final = join(output, 'Pulse Desktop.app');
 const contents = join(app, 'Contents');
-const sign = (file, ...extra) => {
-  run('codesign', '--force', '--options', 'runtime', '--sign', identity, ...extra, file);
-  run('codesign', '--verify', '--strict', '--verbose=2', file);
-};
 try {
   renameSync(join(output, config.productName + '.app'), app);
   run(process.execPath, builder, '--desktop', app);
-  for (const helper of ['node', 'commit', 'nearby']) sign(join(contents, 'Resources', helper));
-  sign(join(contents, 'Frameworks/PulseShared.dylib'));
   run(
     'plutil',
     '-replace',
@@ -59,8 +56,7 @@ try {
     'Pulse Desktop',
     join(contents, 'Info.plist'),
   );
-  sign(app, '--entitlements', join(root, 'src-tauri/entitlements.plist'));
-  run('codesign', '--verify', '--deep', '--strict', app);
+  signApp(app, identity);
   // A failed build must leave the last good test bundle intact.
   if (existsSync(final)) renameSync(final, join(temp, 'previous.app'));
   renameSync(app, final);
