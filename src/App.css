@@ -183,7 +183,7 @@ button { cursor: pointer; }
 .workspace .primary-action { color: white; background: var(--action); }
 .primary-action:enabled:hover { filter: brightness(.94); }
 @media (max-height: 560px) {
-  .library header, .project-header { min-height: 62px; }
+  .library-heading, .project-header { min-height: 62px; }
   .capture-bar { padding-block: 12px; }
   .sheet-content { gap: 12px; padding: 16px 20px; }
   .frame-options button { padding-block: 10px; }
