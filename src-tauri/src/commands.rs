@@ -127,7 +127,12 @@ pub(crate) fn protect_recorder(app: &AppHandle) -> Result<(), String> {
 
 fn press_shutter(app: &AppHandle, input: ShutterInput) -> Result<(), String> {
     #[cfg(windows)]
-    protect_recorder(app)?;
+    protect_recorder(app).inspect_err(|message| {
+        // Button callers receive the command error. The global shortcut has no caller in the UI.
+        if input == ShutterInput::Shortcut {
+            let _ = events::emit_error(app, "capture-unavailable", message);
+        }
+    })?;
     let pressed_at = Instant::now();
     let state = app.state::<AppState>();
     let released = {
@@ -974,7 +979,13 @@ mod timeline_entry_tests {
         for id in ["a", "b"] {
             append_recording(&project.index(), "Demo", clip(id)).unwrap();
         }
+        update_timeline(&project.index(), "Demo", |timeline| {
+            timeline.metadata.tags = Some(vec!["release".into()]);
+            Ok(1)
+        })
+        .unwrap();
         let mut edited = project.read();
+        let original = edited.entries.clone();
         let known = edited
             .entries
             .iter()
@@ -994,8 +1005,7 @@ mod timeline_entry_tests {
         edited.entries[0].label = Some("Opening".into());
         edited.entries[1].deleted = true;
         edited.entries[1].deleted_at = Some("2026-12-28T10:00:00Z".into());
-        edited.metadata.tags = Some(vec!["release".into()]);
-        edit_timeline(&project.index(), "Demo", edited).unwrap();
+        edit_timeline(&project.index(), "Demo", &original, edited.entries).unwrap();
         let mut local = clip("local");
         local.duration_ms = 321;
         append_recording(&project.index(), "Demo", local).unwrap();
@@ -1039,19 +1049,42 @@ mod timeline_entry_tests {
         let path = project.index();
         append_recording(&path, "Demo", clip("a")).unwrap();
         let mut edit = project.read();
+        let original = edit.entries.clone();
         edit.entries[0].label = Some("Edited".into());
         let mut native = clip("a");
         native.duration_ms = 456;
         native.mic_enabled = true;
         append_recording(&path, "Demo", native).unwrap();
         append_recording(&path, "Demo", clip("new")).unwrap();
-        edit_timeline(&path, "Demo", edit).unwrap();
+        edit_timeline(&path, "Demo", &original, edit.entries).unwrap();
         let saved = project.read();
         assert_eq!(saved.entries.len(), 2);
         assert_eq!(saved.entries[0].label.as_deref(), Some("Edited"));
         assert!(saved.entries[0].mic_enabled);
         assert_eq!(saved.entries[1].id, "new");
         assert_eq!(saved.metadata.total_duration, 456 + 1250);
+    }
+
+    #[test]
+    fn an_append_cannot_hide_an_intervening_clip_edit() {
+        let project = ProjectDir::new();
+        let path = project.index();
+        for id in ["a", "b"] {
+            append_recording(&path, "Demo", clip(id)).unwrap();
+        }
+        let original = project.read().entries;
+        let mut changed = original.clone();
+        changed[0].label = Some("Keep this label".into());
+        changed[1].deleted = true;
+        changed[1].deleted_at = Some("2026-12-28T10:00:00Z".into());
+        edit_timeline(&path, "Demo", &original, changed).unwrap();
+        append_recording(&path, "Demo", clip("new")).unwrap();
+        let before_save = fs::read(&path).unwrap();
+
+        let mut stale = original.clone();
+        stale.reverse();
+        assert!(edit_timeline(&path, "Demo", &original, stale).is_err());
+        assert_eq!(fs::read(path).unwrap(), before_save);
     }
 
     #[test]
@@ -1493,7 +1526,12 @@ fn calculate_file_checksum(file_path: &PathBuf) -> Result<String, String> {
 
 /// Save timeline for a specific project
 #[tauri::command]
-pub async fn save_project_timeline(project_name: String, timeline: ProjectTimeline, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn save_project_timeline(
+    project_name: String,
+    original: Vec<TimelineEntry>,
+    entries: Vec<TimelineEntry>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let output_folder = {
         let folder = state.output_folder.lock().map_err(|e| format!("Failed to lock output folder: {}", e))?;
         folder.clone()
@@ -1501,7 +1539,7 @@ pub async fn save_project_timeline(project_name: String, timeline: ProjectTimeli
 
     let timeline_path = output_folder.join(&project_name).join("timeline.json");
 
-    edit_timeline(&timeline_path, &project_name, timeline)
+    edit_timeline(&timeline_path, &project_name, &original, entries)
 }
 
 fn read_timeline(path: &std::path::Path, name: &str) -> Result<ProjectTimeline, String> {
@@ -1559,42 +1597,39 @@ fn update_timeline(
 fn edit_timeline(
     path: &std::path::Path,
     name: &str,
-    mut edited: ProjectTimeline,
+    original: &[TimelineEntry],
+    mut edited: Vec<TimelineEntry>,
 ) -> Result<(), String> {
     update_timeline(path, name, |latest| {
-        if latest.last_modified != edited.last_modified
-            || latest.entries.len() != edited.entries.len()
+        // Compare the rows the user actually saw, in their original order.
+        // A recorder may append takes or refine media metadata independently.
+        let changed = "The project changed. Refresh it before editing clips.";
+        let existing = latest.entries.get_mut(..original.len()).ok_or(changed)?;
+        if edited.len() != original.len()
+            || existing.iter().zip(original).any(|(current, base)| {
+                current.id != base.id
+                    || current.filename != base.filename
+                    || current.label != base.label
+                    || current.deleted != base.deleted
+                    || current.deleted_at != base.deleted_at
+            })
         {
-            // A recording can land between ClipsList's membership check and save.
-            // Carry its native fields and position forward. Reject conflicting
-            // edits or removals instead of silently restoring a stale snapshot.
-            let changed = "The project changed. Refresh it before editing clips.";
-            if latest.entries.len() <= edited.entries.len() {
+            return Err(changed.into());
+        }
+        let mut by_id: HashMap<_, _> = existing.iter().map(|e| (&e.id, e)).collect();
+        for edit in &mut edited {
+            let current = by_id.remove(&edit.id).ok_or(changed)?;
+            if current.filename != edit.filename {
                 return Err(changed.into());
             }
-            let mut by_id: HashMap<_, _> = latest.entries.iter().map(|e| (&e.id, e)).collect();
-            for edit in &mut edited.entries {
-                let current = by_id.remove(&edit.id).ok_or(changed)?;
-                if current.filename != edit.filename {
-                    return Err(changed.into());
-                }
-                *edit = TimelineEntry {
-                    label: edit.label.take(),
-                    deleted: edit.deleted,
-                    deleted_at: edit.deleted_at.take(),
-                    ..current.clone()
-                };
-            }
-            edited.entries.extend(
-                latest
-                    .entries
-                    .iter()
-                    .filter(|e| by_id.contains_key(&e.id))
-                    .cloned(),
-            );
-            edited.metadata = latest.metadata.clone();
+            *edit = TimelineEntry {
+                label: edit.label.take(),
+                deleted: edit.deleted,
+                deleted_at: edit.deleted_at.take(),
+                ..current.clone()
+            };
         }
-        *latest = edited;
+        existing.swap_with_slice(&mut edited);
         Ok(1)
     })
     .map(|_| ())

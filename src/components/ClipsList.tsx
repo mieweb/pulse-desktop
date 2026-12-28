@@ -128,20 +128,17 @@ function ProjectClips({
     return () => { cancelled = true; };
   }, [projectName, refreshKey, clearHistory, setClips]);
 
-  // Serialize edits, including undo/redo. A new recording can arrive while the
-  // user edits a label. Never replace the timeline with a stale set of files.
+  // Each queued edit starts from the preceding visible state, including undo
+  // and redo. The native writer compares it under the same lock used to save.
   useEffect(() => {
-    if (clips === previousClips.current) return;
+    const original = previousClips.current;
+    if (clips === original) return;
     previousClips.current = clips;
-    writes.current = writes.current.then(async () => {
-      const timeline = await invoke<ProjectTimeline>('get_project_timeline', { projectName });
-      const byId = new Map(timeline.entries.map(clip => [clip.id, clip]));
-      if (clips.length !== byId.size || clips.some(clip => byId.get(clip.id)?.filename !== clip.filename)) {
-        setError('The project changed. Refresh it before editing clips.');
-        return false;
-      }
-      timeline.entries = [...clips].reverse();
-      await invoke('save_project_timeline', { projectName, timeline });
+    writes.current = writes.current.then(async saved => {
+      if (!saved) return false; // A refresh must rebase the editor after a conflict.
+      await invoke('save_project_timeline', {
+        projectName, original: [...original].reverse(), entries: [...clips].reverse(),
+      });
       onClipsUpdate();
       setError(null);
       return true;
