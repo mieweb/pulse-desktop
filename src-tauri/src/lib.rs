@@ -1,8 +1,8 @@
 mod commands;
-#[cfg(target_os = "macos")]
 mod remote;
-#[cfg(target_os = "macos")]
 mod frame;
+#[cfg(windows)]
+mod windows_devices;
 #[cfg(target_os = "macos")]
 mod thumbnails;
 #[cfg(target_os = "macos")]
@@ -33,17 +33,13 @@ pub fn run() {
             remote::remote_networks,
             #[cfg(target_os = "macos")]
             remote::remote_open,
-            #[cfg(target_os = "macos")]
             remote::remote_status,
             #[cfg(target_os = "macos")]
             remote::remote_approve,
-            #[cfg(target_os = "macos")]
             remote::remote_close,
-            #[cfg(target_os = "macos")]
             remote::remote_pause,
             #[cfg(target_os = "macos")]
             remote::remote_forget,
-            #[cfg(target_os = "macos")]
             remote::remote_stop_take,
             #[cfg(target_os = "macos")]
             thumbnails::clip_thumbnail,
@@ -55,6 +51,12 @@ pub fn run() {
             shared::open_my_devices,
             #[cfg(target_os = "macos")]
             shared::share_recorded_clip,
+            #[cfg(windows)]
+            windows_devices::devices_snapshot,
+            #[cfg(windows)]
+            windows_devices::devices_action,
+            #[cfg(windows)]
+            frame::pan_capture_frame,
             commands::set_output_folder,
             commands::set_mic_enabled,
             commands::get_audio_devices,
@@ -96,6 +98,8 @@ pub fn run() {
             commands::setup_global_shortcut(&app.handle())?;
             #[cfg(target_os = "macos")]
             shared::start(app.handle().clone());
+            #[cfg(windows)]
+            windows_devices::start(app.handle().clone());
             
             // Initialize output folder and create default project
             let app_handle = app.handle().clone();
@@ -171,10 +175,12 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, event| {
-            #[cfg(target_os = "macos")]
             if matches!(event, tauri::RunEvent::Exit) {
                 frame::hide();
+                #[cfg(target_os = "macos")]
                 shared::stop();
+                #[cfg(windows)]
+                tauri::async_runtime::block_on(windows_devices::stop());
                 tauri::async_runtime::block_on(remote::remote_close());
             }
         });

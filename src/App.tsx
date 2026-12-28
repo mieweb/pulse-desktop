@@ -5,9 +5,10 @@ import { listen } from '@tauri-apps/api/event';
 import { useRecording } from './hooks/useRecording';
 import { useSettings } from './hooks/useSettings';
 import { useProjects } from './hooks/useProjects';
-import { isMac, useCapture } from './hooks/useCapture';
+import { isMac, isWindows, useCapture } from './hooks/useCapture';
 import { ScreenRecordingAccess } from './components/ScreenRecordingAccess';
 import { SettingsPanel } from './components/SettingsPanel';
+import WindowsDevices from './components/WindowsDevices';
 import { PhoneRemote } from './components/PhoneRemote';
 import { RegionOverlay } from './components/RegionOverlay';
 import { ProjectPanel } from './components/ProjectPanel';
@@ -48,14 +49,15 @@ function Workspace() {
   const { settings, updateSettings } = useSettings();
   const [debugDragDrop, setDebugDragDrop] = useState(false);
   const [debugAriaFocus, setDebugAriaFocus] = useState(false);
-  const [sheet, setSheet] = useState<'new' | 'pair' | null>(null);
+  const [sheet, setSheet] = useState<'new' | 'pair' | 'devices' | null>(null);
   const [sharedPulses, setSharedPulses] = useState<'unavailable' | 'ready' | 'opening'>('unavailable');
   const [dark, setDark] = useState(() => {
     const choice = localStorage.getItem('pulse.appearance');
     return choice ? choice === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
   });
   const locked = recording.status === 'recording' || recording.status === 'saving' || capture.phase === 'recording';
-  const error = recording.error?.message || library.error || capture.error;
+  const error = recording.error?.message || library.error || capture.error ||
+    (isWindows && capture.remote?.message);
   const needsScreenAccess = isMac && recording.error?.code === 'screen-capture-permission';
   const pairLabel = capture.remote?.linked
     ? capture.remote.previewing ? 'Live on linked device' : 'My Devices remote'
@@ -99,7 +101,24 @@ function Workspace() {
     }
   };
   const libraryLocked = locked || library.loading || sharedPulses === 'opening';
+  useEffect(() => {
+    if (!isWindows || !capture.frame || sheet) return;
+    const pan = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || !event.altKey || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      if (event.defaultPrevented || !(event.target instanceof Element)) return;
+      if (event.target.closest('input, textarea, select, [contenteditable], dialog, [role="dialog"]')) return;
+      event.preventDefault();
+      void invoke('pan_capture_frame', { direction: event.key }).catch(err => recording.setError(String(err)));
+    };
+    window.addEventListener('keydown', pan);
+    return () => window.removeEventListener('keydown', pan);
+  }, [capture.frame, sheet, recording.setError]);
+
   const openDevices = async () => {
+    if (isWindows) {
+      setSheet('devices');
+      return;
+    }
     try {
       await invoke('open_my_devices');
       setSheet(null);
@@ -114,7 +133,7 @@ function Workspace() {
     } catch (err) { recording.setError(String(err)); }
   };
   const onNewProject = () => setSheet('new');
-  const onPair = () => setSheet('pair');
+  const onPair = () => setSheet(isWindows ? 'devices' : 'pair');
 
   return (
     <main className="workspace" data-theme={dark ? 'dark' : 'light'}>
@@ -124,7 +143,7 @@ function Workspace() {
           localStorage.setItem('pulse.appearance', dark ? 'light' : 'dark');
         }}
         locked={libraryLocked} onNewProject={onNewProject}
-        onOpenDevices={sharedPulses !== 'unavailable' ? openDevices : undefined}
+        onOpenDevices={isWindows || sharedPulses !== 'unavailable' ? openDevices : undefined}
         onOpenShared={sharedPulses !== 'unavailable' ? () => openShared() : undefined}
         onSelect={name => { if (name !== currentProject) void library.select(name); }}
         onRefresh={library.refresh} />
@@ -134,7 +153,7 @@ function Workspace() {
           <button className="circle" title="Open project folder" aria-label="Open project folder" onClick={showFolder}>
             <FolderOpen size={17} />
           </button>
-          {isMac && <button className="pair-button" onClick={onPair} aria-label={pairLabel}
+          {(isMac || (isWindows && capture.remote?.linked)) && <button className="pair-button" onClick={onPair} aria-label={pairLabel}
             disabled={!capture.remoteActive && (locked || (!currentProject && (!capture.phase || capture.phase === 'closed')))}>
             <Smartphone size={16} /><span role="status">{pairLabel}</span>
           </button>}
@@ -155,8 +174,9 @@ function Workspace() {
       </section>
       {sheet === 'new' && <ProjectNameModal onCancel={() => setSheet(null)}
         onSubmit={name => library.select(name, true)} />}
+      {sheet === 'devices' && <WindowsDevices onClose={() => setSheet(null)} />}
       {sheet === 'pair' && <PhoneRemote capture={capture} onClose={() => setSheet(null)}
-        onOpenDevices={sharedPulses !== 'unavailable' ? openDevices : undefined} />}
+        onOpenDevices={isWindows || sharedPulses !== 'unavailable' ? openDevices : undefined} />}
       {import.meta.env.DEV && <DebugControls dragDropEnabled={debugDragDrop} ariaFocusEnabled={debugAriaFocus}
         onDragDropChange={setDebugDragDrop} onAriaFocusChange={setDebugAriaFocus} />}
     </main>

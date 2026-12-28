@@ -1,5 +1,5 @@
-//! A single capture area for the local shutter, remote, preview and AppKit.
-//! Only the Mac's border can move a running take. Never resize or switch displays.
+//! A single capture area for the local shutter, remote, preview and border.
+//! A running take may move inside the selected display, but cannot be resized.
 use crate::state::{AppState, CaptureArea, SelectedFrame};
 use screen_capture::Recorder;
 use std::{
@@ -8,6 +8,36 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
+#[cfg(target_os = "windows")]
+#[path = "frame_windows.rs"]
+mod windows;
+
+#[cfg(target_os = "windows")]
+use windows::{pulse_frame_hide, pulse_frame_show};
+
+#[cfg(target_os = "windows")]
+pub fn protect(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let hwnd = window.hwnd().map_err(|_| "The Pulse window is unavailable.")?;
+    windows::exclude_from_capture(hwnd).map_err(|error| {
+        format!("Windows could not exclude Pulse from screen capture. Check your desktop session and try again. {error}")
+    })
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command]
+pub fn pan_capture_frame(app: AppHandle, direction: String) -> Result<(), String> {
+    let step = match direction.as_str() {
+        "ArrowLeft" => (-16, 0),
+        "ArrowRight" => (16, 0),
+        "ArrowUp" => (0, -16),
+        "ArrowDown" => (0, 16),
+        _ => return Err("Choose an arrow key to pan the frame.".into()),
+    };
+    app.run_on_main_thread(move || windows::pan(step))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
 extern "C" {
     fn pulse_frame_show(
         token: u64,
@@ -22,7 +52,7 @@ extern "C" {
     fn pulse_frame_hide();
 }
 
-// AppKit calls back synchronously on the main thread. Keep the app handle only
+// The native border calls back synchronously on the main thread. Keep the app handle only
 // for as long as the panels are present. No raw pointer crosses a take boundary.
 thread_local! {
     static HOST: RefCell<Option<AppHandle>> = const { RefCell::new(None) };

@@ -1,0 +1,82 @@
+name: Windows recorder
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  media:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Encode and decode H.264 and AAC and check JPEG previews
+        run: cargo test --locked -p screen-capture
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 55
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_CACHE_PATHS: |
+        ~/.cargo/registry
+        ~/.cargo/git
+        target/release/deps
+        target/release/build
+        target/release/.fingerprint
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: mieweb/pulse
+          ref: 26cbee562375c00c162d5fca2b44b705ba455ff5
+          path: pulse
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: actions/cache/restore@v4
+        id: cargo-cache
+        with:
+          path: ${{ env.CARGO_CACHE_PATHS }}
+          key: windows-x64-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            windows-x64-${{ hashFiles('Cargo.lock') }}-
+      - name: Prepare native service and frontend
+        shell: bash
+        run: |
+          npm ci
+          npm ci --prefix pulse
+          npm ci --prefix scripts/windows-devices
+          node scripts/windows-devices/build.mjs pulse
+          node --test scripts/windows-devices/service.test.mjs
+          npm run build
+      - name: Exercise recording state, frame geometry and device storage
+        id: native
+        run: cargo test --locked --release -p pulse-desktop
+      - name: Build the NSIS test installer
+        run: ./scripts/build-windows.ps1 -TestBuild
+      - name: Check installed app and device service in isolation
+        run: ./scripts/test-windows-install.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-windows-x64-test
+          path: |
+            target/windows-test/*-setup.exe
+            target/windows-test/*-setup.exe.sha256
+          if-no-files-found: error
+          retention-days: 5
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' && steps.native.outcome == 'success' }}
+        with:
+          path: ${{ env.CARGO_CACHE_PATHS }}
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}

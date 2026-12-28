@@ -1,0 +1,7 @@
+{
+  "name": "pulse-windows-devices",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "24.x" },
+  "dependencies": { "multicast-dns": "7.2.5" }
+}

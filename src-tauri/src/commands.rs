@@ -9,16 +9,12 @@ use crate::state::{AppState, PreInitStatus, SelectedFrame};
 use crate::events;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use sha2::{Sha256, Digest};
 use std::io::Read;
 use log::{debug, info, warn, error};
 
-#[cfg(target_os = "macos")]
-use crate::capture::macos::ScreenCapturer;
-
-#[cfg(target_os = "windows")]
-use crate::capture::windows::ScreenCapturer;
+use crate::capture::ScreenCapturer;
 
 // Performance thresholds (in milliseconds)
 /// Expected maximum time from hotkey press to recording start (includes all overhead)
@@ -47,7 +43,7 @@ impl ShutterInput {
 
 enum LocalShutter {
     Idle,
-    Held(ShutterInput, oneshot::Sender<()>),
+    Held(ShutterInput, oneshot::Sender<()>, Option<screen_capture::StopMarker>),
     Finishing,
 }
 
@@ -62,17 +58,28 @@ impl LocalShutter {
             return Err("Finish the current recording first.".into());
         }
         let (stop, released) = oneshot::channel();
-        *self = Self::Held(input, stop);
+        *self = Self::Held(input, stop, None);
         Ok(released)
     }
 
     fn release(&mut self, input: ShutterInput) {
-        if matches!(self, Self::Held(owner, _) if *owner == input) {
-            if let Self::Held(_, stop) = std::mem::replace(self, Self::Finishing) {
+        if matches!(self, Self::Held(owner, ..) if *owner == input) {
+            if let Self::Held(_, stop, marker) = std::mem::replace(self, Self::Finishing) {
+                if let Some(marker) = marker { marker.mark(); }
                 // A release during native startup must survive until the recorder can stop.
                 let _ = stop.send(());
             }
         }
+    }
+}
+
+// A release can precede marker registration. Finishing owns the shutter
+// until this worker returns, so a late marker cannot belong to a newer take.
+#[cfg(windows)]
+pub(crate) fn arm_local_stop(marker: screen_capture::StopMarker) {
+    match &mut *LOCAL_SHUTTER.lock().unwrap() {
+        LocalShutter::Held(_, _, slot) => *slot = Some(marker),
+        _ => marker.mark(),
     }
 }
 
@@ -110,16 +117,30 @@ pub fn setup_global_shortcut(app: &AppHandle) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+// Get a checked Win32 result before either local capture or a remote preview
+// starts. Failure must leave the user able to open projects and revoke access.
+#[cfg(windows)]
+pub(crate) fn protect_recorder(app: &AppHandle) -> Result<(), String> {
+    let main = app.get_webview_window("main").ok_or("Recorder window unavailable.")?;
+    crate::frame::protect(&main)
+}
+
 fn press_shutter(app: &AppHandle, input: ShutterInput) -> Result<(), String> {
+    #[cfg(windows)]
+    protect_recorder(app).inspect_err(|message| {
+        // Button callers receive the command error. The global shortcut has no caller in the UI.
+        if input == ShutterInput::Shortcut {
+            let _ = events::emit_error(app, "capture-unavailable", message);
+        }
+    })?;
     let pressed_at = Instant::now();
     let state = app.state::<AppState>();
     let released = {
         // remote_open checks local_recording while holding its session lock. Its
         // nonblocking active() check here makes claiming either shutter exclusive.
         let mut shutter = LOCAL_SHUTTER.lock().unwrap();
-        #[cfg(target_os = "macos")]
         if crate::remote::active() {
-            return Err("Close Desktop remote on the iPhone or pause the remote on the Mac.".into());
+            return Err("Close the remote on the linked device or pause remote recording here.".into());
         }
         if IS_INITIALIZING.load(Ordering::SeqCst) {
             return Err("Wait for screen capture to be ready.".into());
@@ -168,12 +189,8 @@ async fn record_local_take(
     pressed_at: Instant,
 ) -> Result<(), (&'static str, String)> {
     let state = app.state::<AppState>();
-    #[cfg(target_os = "macos")]
     let mut take_frame = crate::frame::TakeFrame::begin(app).map_err(|e| ("CAPTURE_ERROR", e))?;
-    #[cfg(target_os = "macos")]
     let region = take_frame.selected();
-    #[cfg(not(target_os = "macos"))]
-    let region = state.capture_region.lock().unwrap().selected;
     let project = state.current_project.lock().unwrap().clone().ok_or((
         "CAPTURE_ERROR",
         "Select a project before recording.".to_owned(),
@@ -183,7 +200,6 @@ async fn record_local_take(
     let device = state.selected_audio_device.lock().unwrap().clone();
     let prepared = state.capturer.lock().unwrap().take();
     // An earlier project's background preparation can finish after a newer one.
-    #[cfg(target_os = "macos")]
     let prepared = prepared.filter(|capturer| {
         capturer.matches_configuration(&directory, mic, device.as_deref(), region)
     });
@@ -211,11 +227,22 @@ async fn record_local_take(
         *state.capturer.lock().unwrap() = Some(capturer);
         return Ok(());
     }
-    capturer
-        .start_recording(region)
+    #[cfg(windows)]
+    let (notify, ended) = oneshot::channel();
+    if !capturer
+        .start_recording(
+            region,
+            #[cfg(windows)]
+            notify,
+        )
         .await
-        .map_err(|e| ("CAPTURE_ERROR", e))?;
-    #[cfg(target_os = "macos")]
+        .map_err(|e| ("CAPTURE_ERROR", e))?
+    {
+        // Cancelled before any media was accepted. Keep the prepared
+        // configuration, but never announce a clip or touch the timeline.
+        *state.capturer.lock().unwrap() = Some(capturer);
+        return Ok(());
+    }
     capturer.attach_frame(&mut take_frame);
     *state.last_activity.lock().unwrap() = Instant::now();
     let elapsed = pressed_at.elapsed();
@@ -223,8 +250,10 @@ async fn record_local_take(
         warn!("Screen capture took {elapsed:?} to start");
     }
 
-    let _ = released.await;
+    #[cfg(windows)]
+    wait_for_release_or_exit(released, ended).await;
     #[cfg(target_os = "macos")]
+    let _ = released.await;
     drop(take_frame);
     let _ = events::emit_status(app, "saving");
     let (path, duration_seconds) = capturer
@@ -271,11 +300,34 @@ async fn record_local_take(
     Ok(())
 }
 
+// Always join through stop_recording, including when the microphone or
+// video writer fails while a hands-free take is still active.
+#[cfg(any(windows, test))]
+async fn wait_for_release_or_exit(released: oneshot::Receiver<()>, ended: oneshot::Receiver<()>) {
+    tokio::select! {
+        _ = released => (),
+        _ = ended => (),
+    }
+}
+
 #[cfg(test)]
 mod shutter_tests {
     use super::{lock_destination, LocalShutter, ShutterInput::*};
     use std::sync::Mutex;
     use tokio::sync::oneshot::error::TryRecvError;
+
+    #[tokio::test]
+    async fn worker_exit_ends_a_take_without_waiting_for_the_user_to_release() {
+        for input in [HandsFree, Button, Shortcut] {
+            let mut shutter = LocalShutter::Idle;
+            let released = shutter.press(input).unwrap();
+            let (notify, ended) = tokio::sync::oneshot::channel();
+            notify.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1),
+                super::wait_for_release_or_exit(released, ended)).await.unwrap();
+            assert!(shutter.press(input).is_err(), "the worker still owns cleanup");
+        }
+    }
 
     #[test]
     fn destination_is_locked_until_the_take_finishes_saving() {
@@ -406,7 +458,6 @@ pub async fn set_audio_device(app: AppHandle, device_id: String, state: State<'_
 
 // Do not recreate a stream on every mouse event. A local start always checks
 // the prepared configuration against the current selection before reusing it.
-#[cfg(target_os = "macos")]
 pub(crate) fn prepare_moved_frame(app: AppHandle) {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -617,9 +668,7 @@ pub async fn open_file(path: String) -> Result<(), String> {
     
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(&["/C", "start", "", &expanded_path])
-            .spawn()
+        tauri_plugin_opener::open_path(&expanded_path, None::<&str>)
             .map_err(|e| format!("Failed to open file: {}", e))?;
     }
     
@@ -650,6 +699,47 @@ fn display_frame(window: &tauri::WebviewWindow, region: screen_capture::CaptureR
     Ok(SelectedFrame { display_id, x: region.x, y: region.y, width: region.width, height: region.height })
 }
 
+#[cfg(windows)]
+fn display_frame(window: &tauri::WebviewWindow, region: screen_capture::CaptureRegion) -> Result<SelectedFrame, String> {
+    let screen = window.primary_monitor().map_err(|e| e.to_string())?.ok_or("Primary display unavailable")?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let origin = window.inner_position().map_err(|e| e.to_string())?;
+    windows_frame(region, scale, (origin.x, origin.y), (screen.size().width, screen.size().height))
+}
+
+/// The WebView reports logical pixels. The capture API needs physical pixels, with a
+/// portrait ratio that still passes the remote's one-pixel check at fractional DPI.
+#[cfg(any(windows, test))]
+fn windows_frame(region: screen_capture::CaptureRegion, scale: f64, origin: (i32, i32), bounds: (u32, u32)) -> Result<SelectedFrame, String> {
+    let screen_capture::CaptureRegion { x, y, width, height } = region;
+    let to_px = |n: u32| (n as f64 * scale).round() as u32;
+    let invalid = "Choose a frame that fits on the primary display.";
+    let x = to_px(x).checked_add_signed(origin.0).ok_or(invalid)?;
+    let y = to_px(y).checked_add_signed(origin.1).ok_or(invalid)?;
+    let mut w = to_px(width);
+    let mut h = to_px(height);
+    if (16 * i64::from(width) - 9 * i64::from(height)).abs() <= 16 {
+        w = (h as f64 * 9.0 / 16.0).round() as u32;
+    } else if (9 * i64::from(width) - 16 * i64::from(height)).abs() <= 16 {
+        h = (w as f64 * 9.0 / 16.0).round() as u32;
+    }
+    if w < 16 || h < 16 || w > bounds.0 || h > bounds.1 ||
+        x.saturating_add(w) > bounds.0.saturating_add(2) ||
+        y.saturating_add(h) > bounds.1.saturating_add(2) {
+        return Err(invalid.into());
+    }
+    Ok(SelectedFrame { display_id: 0, x: x.min(bounds.0 - w), y: y.min(bounds.1 - h), width: w, height: h })
+}
+
+#[test]
+fn windows_selector_scales_portrait_and_rejects_offscreen_input() {
+    let rect = || screen_capture::CaptureRegion { x: 12, y: 30, width: 254, height: 450 };
+    let frame = windows_frame(rect(), 1.5, (0, 0), (1920, 1080)).unwrap();
+    assert_eq!((frame.x, frame.y, frame.width, frame.height), (18, 45, 380, 675));
+    assert!(windows_frame(rect(), 1.5, (1900, 0), (1920, 1080)).is_err());
+    assert!(windows_frame(rect(), 1.5, (-100, 0), (1920, 1080)).is_err());
+}
+
 /// Set capture region for recording
 #[tauri::command]
 pub async fn set_capture_region(
@@ -662,14 +752,8 @@ pub async fn set_capture_region(
     height: u32,
 ) -> Result<(), String> {
     if local_recording() { return Err("Stop recording before reframing.".into()); }
-    #[cfg(target_os = "macos")]
     let frame = display_frame(&window, screen_capture::CaptureRegion { x, y, width, height })?;
-    #[cfg(not(target_os = "macos"))]
-    let frame = SelectedFrame { display_id: 0, x, y, width, height };
-    #[cfg(target_os = "macos")]
     crate::frame::select(&app, Some(frame))?;
-    #[cfg(not(target_os = "macos"))]
-    { state.capture_region.lock().unwrap().selected = Some(frame); }
     info!("📏 Capture region set: {}x{} at ({}, {})", width, height, x, y);
     
     // Re-initialize capturer with new region
@@ -685,10 +769,7 @@ pub async fn set_capture_region(
 #[tauri::command]
 pub async fn clear_capture_region(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if local_recording() { return Err("Stop recording before reframing.".into()); }
-    #[cfg(target_os = "macos")]
     crate::frame::select(&app, None)?;
-    #[cfg(not(target_os = "macos"))]
-    { state.capture_region.lock().unwrap().selected = None; }
     info!("🖥️ Capture region cleared - using full screen");
     
     // Re-initialize capturer for full screen
@@ -720,6 +801,12 @@ pub async fn get_capture_region(
         }
         return Ok(Some((frame.x - origin.x, frame.y - origin.y, frame.width, frame.height)));
     }
+    #[cfg(windows)]
+    if window.label() == "region_selector" {
+        let scale = window.scale_factor().map_err(|e| e.to_string())?;
+        let point = |n: u32| (n as f64 / scale).round() as u32;
+        return Ok(Some((point(frame.x), point(frame.y), point(frame.width), point(frame.height))));
+    }
     Ok(Some((frame.x, frame.y, frame.width, frame.height)))
 }
 
@@ -742,9 +829,11 @@ pub async fn open_region_selector(
         return existing.set_focus().map_err(|e| e.to_string());
     }
     let main = app.get_webview_window("main").ok_or("Main window is unavailable")?;
+    #[cfg(windows)]
+    let monitor = main.primary_monitor().map_err(|e| e.to_string())?.ok_or("Primary display unavailable")?;
+    #[cfg(target_os = "macos")]
     let monitor = main.current_monitor().map_err(|e| e.to_string())?.ok_or("Display unavailable")?;
     let builder = WebviewWindowBuilder::new(&app, "region_selector", WebviewUrl::App(url.into()));
-    #[cfg(target_os = "macos")]
     let builder = builder.transparent(true);
     let window = builder
     .title("Select Capture Region")
@@ -757,7 +846,11 @@ pub async fn open_region_selector(
     .focused(true)
     .build()
     .map_err(|e| format!("Failed to create region selector window: {}", e))?;
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    if let Err(error) = crate::frame::protect(&window) {
+        let _ = window.destroy();
+        return Err(error);
+    }
     {
         if let Err(error) = crate::frame::selecting(&app, true) {
             let _ = window.destroy();
@@ -831,7 +924,7 @@ pub struct TimelineEntry {
 
 #[cfg(test)]
 mod timeline_entry_tests {
-    use super::TimelineEntry;
+    use super::*;
     use serde_json::{json, Value};
 
     fn original_entry() -> Value {
@@ -846,6 +939,192 @@ mod timeline_entry_tests {
             "notes": null,
             "checksum": "existing checksum"
         })
+    }
+
+    fn clip(id: &str) -> TimelineEntry {
+        let mut entry: TimelineEntry = serde_json::from_value(original_entry()).unwrap();
+        entry.id = id.into();
+        entry.filename = format!("{id}.mp4");
+        entry.checksum = Some(id.into());
+        entry
+    }
+
+    struct ProjectDir(PathBuf);
+
+    impl ProjectDir {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("pulse-project-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn index(&self) -> PathBuf {
+            self.0.join("timeline.json")
+        }
+
+        fn read(&self) -> ProjectTimeline {
+            read_timeline(&self.index(), "Demo").unwrap()
+        }
+    }
+
+    impl Drop for ProjectDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn finishing_a_slow_scan_keeps_edits_and_recordings_saved_during_the_probe() {
+        let project = ProjectDir::new();
+        for id in ["a", "b"] {
+            append_recording(&project.index(), "Demo", clip(id)).unwrap();
+        }
+        update_timeline(&project.index(), "Demo", |timeline| {
+            timeline.metadata.tags = Some(vec!["release".into()]);
+            Ok(1)
+        })
+        .unwrap();
+        let mut edited = project.read();
+        let original = edited.entries.clone();
+        let known = edited
+            .entries
+            .iter()
+            .map(|e| (e.filename.clone(), e.id.clone()))
+            .collect();
+        let files = ["a", "b", "phone", "local"]
+            .into_iter()
+            .map(|id| (format!("{id}.mp4"), id.into()))
+            .collect();
+        for id in ["phone", "local"] {
+            fs::write(project.0.join(format!("{id}.mp4")), id).unwrap();
+        }
+
+        // While the phone's duration is being measured, the user edits the
+        // original rows and a newer recording finishes outside this scan.
+        edited.entries.reverse();
+        edited.entries[0].label = Some("Opening".into());
+        edited.entries[1].deleted = true;
+        edited.entries[1].deleted_at = Some("2026-12-28T10:00:00Z".into());
+        edit_timeline(&project.index(), "Demo", &original, edited.entries).unwrap();
+        let mut local = clip("local");
+        local.duration_ms = 321;
+        append_recording(&project.index(), "Demo", local).unwrap();
+        append_recording(&project.index(), "Demo", clip("later")).unwrap();
+        let finish = || {
+            commit_scan(
+                &project.0,
+                "Demo",
+                &known,
+                &files,
+                vec![clip("phone"), clip("local")],
+            )
+            .unwrap()
+        };
+        assert_eq!(finish(), 1);
+        assert_eq!(finish(), 0, "A second watcher must not duplicate imports");
+
+        let saved = project.read();
+        assert_eq!(
+            saved
+                .entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a", "local", "later", "phone"]
+        );
+        assert_eq!(saved.entries[0].label.as_deref(), Some("Opening"));
+        assert!(saved.entries[1].deleted);
+        assert_eq!(
+            saved.entries[1].deleted_at.as_deref(),
+            Some("2026-12-28T10:00:00Z")
+        );
+        assert_eq!(saved.metadata.tags.unwrap(), ["release"]);
+        assert_eq!(saved.metadata.total_videos, 4);
+        assert_eq!(saved.metadata.total_duration, 3 * 1250 + 321);
+    }
+
+    #[test]
+    fn a_recording_between_edit_load_and_save_survives_with_its_native_metadata() {
+        let project = ProjectDir::new();
+        let path = project.index();
+        append_recording(&path, "Demo", clip("a")).unwrap();
+        let mut edit = project.read();
+        let original = edit.entries.clone();
+        edit.entries[0].label = Some("Edited".into());
+        let mut native = clip("a");
+        native.duration_ms = 456;
+        native.mic_enabled = true;
+        append_recording(&path, "Demo", native).unwrap();
+        append_recording(&path, "Demo", clip("new")).unwrap();
+        edit_timeline(&path, "Demo", &original, edit.entries).unwrap();
+        let saved = project.read();
+        assert_eq!(saved.entries.len(), 2);
+        assert_eq!(saved.entries[0].label.as_deref(), Some("Edited"));
+        assert!(saved.entries[0].mic_enabled);
+        assert_eq!(saved.entries[1].id, "new");
+        assert_eq!(saved.metadata.total_duration, 456 + 1250);
+    }
+
+    #[test]
+    fn an_append_cannot_hide_an_intervening_clip_edit() {
+        let project = ProjectDir::new();
+        let path = project.index();
+        for id in ["a", "b"] {
+            append_recording(&path, "Demo", clip(id)).unwrap();
+        }
+        let original = project.read().entries;
+        let mut changed = original.clone();
+        changed[0].label = Some("Keep this label".into());
+        changed[1].deleted = true;
+        changed[1].deleted_at = Some("2026-12-28T10:00:00Z".into());
+        edit_timeline(&path, "Demo", &original, changed).unwrap();
+        append_recording(&path, "Demo", clip("new")).unwrap();
+        let before_save = fs::read(&path).unwrap();
+
+        let mut stale = original.clone();
+        stale.reverse();
+        assert!(edit_timeline(&path, "Demo", &original, stale).is_err());
+        assert_eq!(fs::read(path).unwrap(), before_save);
+    }
+
+    #[test]
+    fn a_case_only_rename_keeps_one_edited_row() {
+        let project = ProjectDir::new();
+        let path = project.index();
+        let mut original = clip("take");
+        original.label = Some("Intro".into());
+        fs::write(project.0.join("take.mp4"), b"take").unwrap();
+        append_recording(&path, "Demo", original).unwrap();
+        fs::rename(project.0.join("take.mp4"), project.0.join("Take.mp4")).unwrap();
+        let mut scanned = clip("take");
+        scanned.id = "new-scan".into();
+        scanned.filename = "Take.mp4".into();
+        let known = HashMap::from([("take.mp4".into(), "take".into())]);
+        let files = HashMap::from([("Take.mp4".into(), "take".into())]);
+        commit_scan(&project.0, "Demo", &known, &files, vec![scanned]).unwrap();
+        let saved = project.read();
+        assert_eq!(saved.entries.len(), 1);
+        assert_eq!(saved.entries[0].filename, "Take.mp4");
+        assert_eq!(saved.entries[0].id, "take");
+        assert_eq!(saved.entries[0].label.as_deref(), Some("Intro"));
+        assert_eq!(saved.metadata.total_duration, 1250);
+    }
+
+    #[test]
+    fn concurrent_appends_do_not_replace_one_another() {
+        let project = ProjectDir::new();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for id in ["a", "b", "c", "d"] {
+                let barrier = &barrier;
+                let path = project.index();
+                scope.spawn(move || {
+                    barrier.wait();
+                    append_recording(&path, "Demo", clip(id)).unwrap();
+                });
+            }
+        });
+        assert_eq!(project.read().metadata.total_videos, 4);
     }
 
     #[test]
@@ -1270,7 +1549,12 @@ fn calculate_file_checksum(file_path: &PathBuf) -> Result<String, String> {
 
 /// Save timeline for a specific project
 #[tauri::command]
-pub async fn save_project_timeline(project_name: String, timeline: ProjectTimeline, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn save_project_timeline(
+    project_name: String,
+    original: Vec<TimelineEntry>,
+    entries: Vec<TimelineEntry>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let output_folder = {
         let folder = state.output_folder.lock().map_err(|e| format!("Failed to lock output folder: {}", e))?;
         folder.clone()
@@ -1278,18 +1562,100 @@ pub async fn save_project_timeline(project_name: String, timeline: ProjectTimeli
 
     let timeline_path = output_folder.join(&project_name).join("timeline.json");
 
-    // Update lastModified timestamp
-    let mut updated_timeline = timeline;
-    updated_timeline.last_modified = chrono::Utc::now().to_rfc3339();
-    updated_timeline.update_totals();
+    edit_timeline(&timeline_path, &project_name, &original, entries)
+}
 
-    let json = serde_json::to_string_pretty(&updated_timeline)
-        .map_err(|e| format!("Failed to serialize timeline: {}", e))?;
+fn read_timeline(path: &std::path::Path, name: &str) -> Result<ProjectTimeline, String> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse timeline: {e}"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let now = chrono::Utc::now().to_rfc3339();
+            Ok(ProjectTimeline {
+                project_name: name.to_owned(),
+                created_at: now.clone(),
+                last_modified: now,
+                entries: Vec::new(),
+                metadata: TimelineMetadata {
+                    total_videos: 0,
+                    total_duration: 0,
+                    default_aspect_ratio: None,
+                    tags: None,
+                },
+            })
+        }
+        Err(e) => Err(format!("Failed to read timeline: {e}")),
+    }
+}
 
-    fs::write(&timeline_path, json)
-        .map_err(|e| format!("Failed to write timeline: {}", e))?;
+// Only the final read, merge and publish share a lock. Movie probes and hashes
+// can run concurrently with clip edits, local recording and other scans.
+fn update_timeline(
+    path: &std::path::Path,
+    name: &str,
+    apply: impl FnOnce(&mut ProjectTimeline) -> Result<u32, String>,
+) -> Result<u32, String> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _write = WRITES.lock().map_err(|_| "Could not lock the timeline.")?;
+    let mut latest = read_timeline(path, name)?;
+    let changes = apply(&mut latest)?;
+    if changes != 0 {
+        latest.last_modified = chrono::Utc::now().to_rfc3339();
+        latest.update_totals();
+        let json = serde_json::to_vec_pretty(&latest)
+            .map_err(|e| format!("Failed to serialize timeline: {e}"))?;
+        // Readers (including the clip sharing bridge) must see a complete file.
+        let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&temp, json)
+            .and_then(|_| fs::rename(&temp, path))
+            .map_err(|e| {
+                let _ = fs::remove_file(temp);
+                format!("Failed to save timeline: {e}")
+            })?;
+    }
+    Ok(changes)
+}
 
-    Ok(())
+fn edit_timeline(
+    path: &std::path::Path,
+    name: &str,
+    original: &[TimelineEntry],
+    mut edited: Vec<TimelineEntry>,
+) -> Result<(), String> {
+    update_timeline(path, name, |latest| {
+        // Compare the rows the user actually saw, in their original order.
+        // A recorder may append takes or refine media metadata independently.
+        let changed = "The project changed. Refresh it before editing clips.";
+        let existing = latest.entries.get_mut(..original.len()).ok_or(changed)?;
+        if edited.len() != original.len()
+            || existing.iter().zip(original).any(|(current, base)| {
+                current.id != base.id
+                    || current.filename != base.filename
+                    || current.label != base.label
+                    || current.deleted != base.deleted
+                    || current.deleted_at != base.deleted_at
+            })
+        {
+            return Err(changed.into());
+        }
+        let mut by_id: HashMap<_, _> = existing.iter().map(|e| (&e.id, e)).collect();
+        for edit in &mut edited {
+            let current = by_id.remove(&edit.id).ok_or(changed)?;
+            if current.filename != edit.filename {
+                return Err(changed.into());
+            }
+            *edit = TimelineEntry {
+                label: edit.label.take(),
+                deleted: edit.deleted,
+                deleted_at: edit.deleted_at.take(),
+                ..current.clone()
+            };
+        }
+        existing.swap_with_slice(&mut edited);
+        Ok(1)
+    })
+    .map(|_| ())
 }
 
 /// Reconcile timeline with actual files in project folder
@@ -1312,27 +1678,12 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
         return Err("Project folder does not exist".to_string());
     }
 
-    // Read existing timeline or create new one
-    let mut timeline = if timeline_path.exists() {
-        let content = fs::read_to_string(&timeline_path)
-            .map_err(|e| format!("Failed to read timeline: {}", e))?;
-        serde_json::from_str::<ProjectTimeline>(&content)
-            .map_err(|e| format!("Failed to parse timeline: {}", e))?
-    } else {
-        let now = chrono::Utc::now().to_rfc3339();
-        ProjectTimeline {
-            project_name: project_name.clone(),
-            created_at: now.clone(),
-            last_modified: now,
-            entries: Vec::new(),
-            metadata: TimelineMetadata {
-                total_videos: 0,
-                total_duration: 0,
-                default_aspect_ratio: None,
-                tags: None,
-            },
-        }
-    };
+    // This snapshot only decides what to probe. Never publish it after an await.
+    let known: HashMap<_, _> = read_timeline(&timeline_path, &project_name)?
+        .entries
+        .into_iter()
+        .map(|entry| (entry.filename, entry.id))
+        .collect();
 
     // Get all video files in the project folder with their checksums
     let entries = fs::read_dir(&project_folder).map_err(|e| format!("Failed to read project folder: {}", e))?;
@@ -1360,66 +1711,9 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
         }
     }
 
-    let mut changes_count = 0u32;
-
-    // Step 1: Remove deleted files from timeline
-    let original_count = timeline.entries.len();
-    timeline.entries.retain(|entry| {
-        let exists = actual_files.contains_key(&entry.filename);
-        if !exists {
-            info!("🗑️  Removed deleted file from timeline: {}", entry.filename);
-        }
-        exists
-    });
-    let deleted_count = original_count - timeline.entries.len();
-    changes_count += deleted_count as u32;
-
-    // Step 2: Build checksum maps for rename detection
-    let mut timeline_checksums: HashMap<String, usize> = HashMap::new(); // checksum -> index in entries
-    for (idx, entry) in timeline.entries.iter().enumerate() {
-        if let Some(checksum) = &entry.checksum {
-            timeline_checksums.insert(checksum.clone(), idx);
-        }
-    }
-
-    let mut actual_checksums: HashMap<String, String> = HashMap::new(); // checksum -> filename
+    let mut additions = Vec::new();
     for (filename, checksum) in &actual_files {
-        actual_checksums.insert(checksum.clone(), filename.clone());
-    }
-
-    // Step 3: Detect renames by matching checksums
-    for entry in timeline.entries.iter_mut() {
-        if let Some(old_checksum) = &entry.checksum {
-            // If the current filename doesn't exist but checksum matches another file
-            if !actual_files.contains_key(&entry.filename) {
-                if let Some(new_filename) = actual_checksums.get(old_checksum) {
-                    info!("📝 Detected rename: {} -> {}", entry.filename, new_filename);
-                    entry.filename = new_filename.clone();
-                    entry.notes = Some(format!("File renamed during reconciliation"));
-                    changes_count += 1;
-                }
-            }
-        }
-    }
-
-    // Step 4: Update checksums for existing entries
-    for entry in timeline.entries.iter_mut() {
-        if let Some(checksum) = actual_files.get(&entry.filename) {
-            if entry.checksum.is_none() || entry.checksum.as_ref() != Some(checksum) {
-                entry.checksum = Some(checksum.clone());
-            }
-        }
-    }
-
-    // Step 5: Add new files that aren't in timeline
-    let previous_len = timeline.entries.len();
-    let existing_filenames: std::collections::HashSet<String> = timeline.entries
-        .iter()
-        .map(|entry| entry.filename.clone())
-        .collect();
-
-    for (filename, checksum) in &actual_files {
-        if !existing_filenames.contains(filename) {
+        if !known.contains_key(filename) {
             let file_path = project_folder.join(filename);
             
             // Try to get file metadata
@@ -1447,8 +1741,17 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
             // Create timeline entry for new file
             let entry_id = uuid::Uuid::new_v4().to_string();
             
-            // Calculate actual video duration
-            let duration_ms = match calculate_video_duration(&file_path) {
+            #[cfg(not(windows))]
+            let measured = calculate_video_duration(&file_path);
+            // Windows needs a COM worker separate from the WebView's single-threaded apartment.
+            #[cfg(windows)]
+            let measured = tauri::async_runtime::spawn_blocking(move || {
+                calculate_video_duration(&file_path)
+            })
+            .await
+            .map_err(|e| format!("Duration reader stopped: {e}"))
+            .and_then(|result| result);
+            let duration_ms = match measured {
                 Ok(duration) => {
                     info!("📊 Calculated actual video duration: {}ms", duration);
                     duration
@@ -1474,32 +1777,75 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
                 checksum: Some(checksum.clone()),
             };
 
-            info!("➕ Added new file to timeline: {}", filename);
-            timeline.entries.push(entry);
-            changes_count += 1;
+            additions.push(entry);
         }
     }
 
-    // Preserve manual ordering when a new phone take lands in a project.
-    timeline.entries[previous_len..].sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+    commit_scan(&project_folder, &project_name, &known, &actual_files, additions)
+}
 
-    // Update timeline metadata
-    timeline.last_modified = chrono::Utc::now().to_rfc3339();
-    timeline.update_totals();
-
-    // Only save timeline if changes were detected (avoid infinite filesystem watcher loop)
-    if changes_count > 0 {
-        let timeline_json = serde_json::to_string_pretty(&timeline)
-            .map_err(|e| format!("Failed to serialize timeline: {}", e))?;
-
-        fs::write(&timeline_path, timeline_json)
-            .map_err(|e| format!("Failed to write timeline.json: {}", e))?;
-        
-        info!("✅ Reconciliation complete: {} changes detected and saved", changes_count);
-    } else {
-        debug!("✅ Reconciliation complete: 0 changes detected (no file write needed)");
-    }
-    Ok(changes_count)
+fn commit_scan(
+    folder: &std::path::Path,
+    name: &str,
+    known: &HashMap<String, String>,
+    files: &HashMap<String, String>,
+    mut additions: Vec<TimelineEntry>,
+) -> Result<u32, String> {
+    update_timeline(&folder.join("timeline.json"), name, |latest| {
+        let mut changes = 0;
+        let present: HashSet<_> = latest.entries.iter().map(|e| &e.filename).collect();
+        additions.retain(|entry| {
+            !present.contains(&entry.filename) && folder.join(&entry.filename).is_file()
+        });
+        latest.entries.retain_mut(|entry| {
+            // A newer scan or a completed local take can own a file outside
+            // this scan, including one we were still measuring.
+            if known.get(&entry.filename) != Some(&entry.id) {
+                return true;
+            }
+            if let Some(sum) = files.get(&entry.filename) {
+                if entry.checksum.as_ref() != Some(sum) {
+                    entry.checksum = Some(sum.clone());
+                    changes += 1;
+                }
+                return true;
+            }
+            let old = folder.join(&entry.filename);
+            match old.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(info) if info.is_file() => {
+                    // On case-insensitive volumes the old spelling can still open
+                    // the renamed file. Ask the filesystem for the stored spelling
+                    // so distinct files on case-sensitive volumes stay separate.
+                    if let Ok(actual) = old.canonicalize() {
+                        if let Some(index) = additions.iter().position(|candidate| {
+                            actual.file_name() == Some(std::ffi::OsStr::new(&candidate.filename))
+                        }) {
+                            let renamed = additions.swap_remove(index);
+                            entry.filename = renamed.filename;
+                            entry.checksum = renamed.checksum;
+                            changes += 1;
+                        }
+                    }
+                    return true;
+                }
+                // An unavailable file or symlink is not evidence of deletion.
+                _ => return true,
+            }
+            changes += 1;
+            if let Some(index) = additions.iter().position(|candidate| {
+                entry.checksum.is_some() && candidate.checksum == entry.checksum
+            }) {
+                entry.filename = additions.swap_remove(index).filename;
+                return true;
+            }
+            false
+        });
+        additions.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+        changes += additions.len() as u32;
+        latest.entries.extend(additions);
+        Ok(changes)
+    })
 }
 
 // Helper function to detect video properties from filename
@@ -1552,10 +1898,22 @@ fn calculate_video_duration(file_path: &std::path::Path) -> Result<u64, String> 
     Ok((duration_seconds * 1000.0) as u64) // Convert to milliseconds
 }
 
-#[cfg(not(target_os = "macos"))]
-fn calculate_video_duration(file_path: &std::path::Path) -> Result<u64, String> {
-    // Fallback for non-macOS platforms
-    estimate_duration_from_file_size(std::fs::metadata(file_path)?.len())
+#[cfg(windows)]
+use screen_capture::video_duration_ms as calculate_video_duration;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn calculate_video_duration(_file_path: &std::path::Path) -> Result<u64, String> {
+    Err("No video metadata reader is available on this platform.".into())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn an_empty_movie_has_no_measured_duration() {
+    let path = std::env::temp_dir().join(format!("Pulse-empty-{}.mp4", uuid::Uuid::new_v4()));
+    drop(fs::File::create_new(&path).unwrap());
+    let duration = calculate_video_duration(&path);
+    fs::remove_file(path).unwrap();
+    assert!(duration.is_err(), "Only reconciliation may supply an estimate");
 }
 
 // Helper function to estimate duration from file size (fallback)
@@ -1585,28 +1943,6 @@ pub async fn add_timeline_entry(
 
     let project_name = current_project.ok_or("No current project set")?;
     let timeline_path = output_folder.join(&project_name).join("timeline.json");
-
-    // Read existing timeline or create new one
-    let mut timeline = if timeline_path.exists() {
-        let content = fs::read_to_string(&timeline_path)
-            .map_err(|e| format!("Failed to read timeline: {}", e))?;
-        serde_json::from_str::<ProjectTimeline>(&content)
-            .map_err(|e| format!("Failed to parse timeline: {}", e))?
-    } else {
-        let now = chrono::Utc::now().to_rfc3339();
-        ProjectTimeline {
-            project_name: project_name.clone(),
-            created_at: now.clone(),
-            last_modified: now,
-            entries: Vec::new(),
-            metadata: TimelineMetadata {
-                total_videos: 0,
-                total_duration: 0,
-                default_aspect_ratio: None,
-                tags: None,
-            },
-        }
-    };
 
     // The timeline badge describes the microphone specifically, even with system audio enabled.
     let mic_enabled = {
@@ -1638,20 +1974,35 @@ pub async fn add_timeline_entry(
         checksum,
     };
 
-    // Add entry and update metadata
-    timeline.entries.push(entry);
-    timeline.last_modified = now;
-    timeline.update_totals();
+    append_recording(&timeline_path, &project_name, entry)
+}
 
-
-    // Save updated timeline
-    let timeline_json = serde_json::to_string_pretty(&timeline)
-        .map_err(|e| format!("Failed to serialize timeline: {}", e))?;
-
-    fs::write(&timeline_path, timeline_json)
-        .map_err(|e| format!("Failed to write timeline.json: {}", e))?;
-
-    Ok(())
+fn append_recording(
+    path: &std::path::Path,
+    name: &str,
+    entry: TimelineEntry,
+) -> Result<(), String> {
+    update_timeline(path, name, |latest| {
+        if let Some(current) = latest
+            .entries
+            .iter_mut()
+            .find(|e| e.filename == entry.filename)
+        {
+            // A watcher may have imported this file while the recorder hashed it.
+            // Keep the row's identity, labels, deletion state and manual order.
+            current.duration_ms = entry.duration_ms;
+            current.aspect_ratio = entry.aspect_ratio;
+            current.resolution = entry.resolution;
+            current.mic_enabled = entry.mic_enabled;
+            if entry.checksum.is_some() {
+                current.checksum = entry.checksum;
+            }
+        } else {
+            latest.entries.push(entry);
+        }
+        Ok(1)
+    })
+    .map(|_| ())
 }
 
 /// Get the current pre-initialization status

@@ -1,4 +1,4 @@
-// macOS-specific capture implementation using native ScreenCaptureKit
+// Platform-specific media operations live in the screen-capture crate.
 
 use crate::state::SelectedFrame;
 use std::path::{Path, PathBuf};
@@ -49,9 +49,9 @@ impl ScreenCapturer {
             && self.prepared_region == region
     }
 
-    /// Pre-initialize the recorder (slow, ~2-3 seconds) so it's ready to start instantly
+    /// Prepare the destination and native recorder without starting a take.
     pub async fn pre_initialize(&mut self, region: Option<SelectedFrame>) -> Result<(), String> {
-        info!("🚀 Pre-initializing ScreenCaptureKit (this takes 2-3 seconds)...");
+        info!("🚀 Preparing screen capture...");
         let init_start = Instant::now();
         
         // Get next sequential recording path and store it
@@ -70,7 +70,7 @@ impl ScreenCapturer {
             region: region.map(SelectedFrame::region),
         };
 
-        // Create recorder (this is the slow part - initializes ScreenCaptureKit)
+        // Create recorder
         let recorder = Recorder::new(config)
             .map_err(|e| format!("Failed to create recorder: {}", e))?;
 
@@ -80,14 +80,17 @@ impl ScreenCapturer {
         self.pre_initialized = true;
         
         let init_duration = init_start.elapsed();
-        info!("✅ ScreenCaptureKit pre-initialized in {:?}", init_duration);
+        info!("✅ Screen capture prepared in {:?}", init_duration);
         
         Ok(())
     }
 
-    /// Start recording the screen with optional region
-    /// If pre_initialize() was called, this should be instant (<100ms)
-    pub async fn start_recording(&mut self, region: Option<SelectedFrame>) -> Result<(), String> {
+    /// Returns false if the shutter was released during Windows initialization.
+    pub async fn start_recording(
+        &mut self,
+        region: Option<SelectedFrame>,
+        #[cfg(windows)] ended: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<bool, String> {
         if self.is_recording {
             return Err("Already recording".to_string());
         }
@@ -109,8 +112,14 @@ impl ScreenCapturer {
             return Err("No prepared output path available".to_string());
         }
 
-        // Start recording (should be instant if pre-initialized)
         if let Some(ref mut recorder) = self.recorder {
+            #[cfg(windows)]
+            if !recorder.lock().unwrap().start_monitored(crate::commands::arm_local_stop, move || {
+                let _ = ended.send(());
+            })? {
+                return Ok(false);
+            }
+            #[cfg(target_os = "macos")]
             recorder.lock().unwrap().start()
                 .map_err(|e| format!("Failed to start recording: {}", e))?;
 
@@ -123,7 +132,7 @@ impl ScreenCapturer {
             return Err("Recorder not initialized".to_string());
         }
 
-        Ok(())
+        Ok(true)
     }
 
     pub fn attach_frame(&self, frame: &mut crate::frame::TakeFrame) {

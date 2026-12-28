@@ -53,10 +53,15 @@ pub fn networks() -> Result<Vec<Network>, String> {
     let mut result = Vec::new();
     for interface in if_addrs::get_if_addrs().map_err(|e| e.to_string())? {
         // Darwin assigns enN names to Wi-Fi/Ethernet. Exclude tunnel, loopback and bridge interfaces.
+        #[cfg(target_os = "macos")]
         let physical = interface
             .name
             .strip_prefix("en")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        #[cfg(windows)]
+        let physical = interface
+            .index
+            .is_some_and(crate::windows_devices::physical_lan);
         if let IfAddr::V4(addr) = interface.addr {
             if physical && addr.ip.is_private() && u32::from(addr.netmask) != 0 {
                 result.push(Network {
@@ -83,6 +88,10 @@ impl Network {
 }
 
 pub trait Take: Send {
+    fn take_completion(&mut self) -> Option<oneshot::Receiver<()>> {
+        None
+    }
+
     fn audio_source(&self) -> AudioSource;
     fn finish(self: Box<Self>) -> Result<PathBuf, String>;
 }
@@ -109,6 +118,14 @@ pub struct Session {
     closing: watch::Sender<bool>,
 }
 
+struct FailedTake {
+    id: Uuid,
+    notify_phone: bool,
+}
+
+const CAPTURE_FAILED: &str =
+    "Desktop recording stopped. Check the selected audio input and display.";
+
 struct Inner {
     invite: Option<String>,
     expires: Instant,
@@ -118,6 +135,7 @@ struct Inner {
     last_seen: Option<Instant>,
     last_preview: Option<Instant>,
     recording: Option<(Uuid, Box<dyn Take>)>,
+    failed: Option<FailedTake>,
     completed: VecDeque<Uuid>,
     error: Option<String>,
 }
@@ -371,6 +389,7 @@ async fn prepare(
         last_seen: linked_token.map(|_| Instant::now()),
         last_preview: None,
         recording: None,
+        failed: None,
         error: None,
     };
     if inner.record.verifier.is_some() {
@@ -625,6 +644,9 @@ async fn start_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId)
     if let Some((_, take)) = state.recording.as_ref().filter(|(active, _)| *active == id) {
         return started(take.audio_source());
     }
+    if state.failed.as_ref().is_some_and(|failed| failed.id == id) {
+        return Err(fail(StatusCode::CONFLICT, CAPTURE_FAILED));
+    }
     if state.recording.is_some() || state.record.ready.is_some() || state.completed.contains(&id) {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -637,8 +659,12 @@ async fn start_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId)
         .map_err(|e| e.to_string())
         .and_then(|r| r);
     match result {
-        Ok(recorder) => {
+        Ok(mut recorder) => {
             let source = recorder.audio_source();
+            if let Some(ended) = recorder.take_completion() {
+                watch_completion(&session, id, ended);
+            }
+            state.failed = None;
             state.recording = Some((id, recorder));
             state.last_seen = Some(Instant::now());
             state.error = None;
@@ -649,6 +675,36 @@ async fn start_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId)
             Err(fail(StatusCode::CONFLICT, message))
         }
     }
+}
+
+fn watch_completion(session: &Arc<Session>, id: Uuid, ended: oneshot::Receiver<()>) {
+    let session = Arc::downgrade(session);
+    tokio::spawn(async move {
+        // A dropped sender also wakes us if the native thread panicked.
+        let _ = ended.await;
+        let Some(session) = session.upgrade() else {
+            return;
+        };
+        let mut state = session.inner.lock().await;
+        // An ordinary Stop removes the take before joining it. Never finish a
+        // newer take when the previous worker's notification arrives late.
+        if !state
+            .recording
+            .as_ref()
+            .is_some_and(|(active, _)| *active == id)
+        {
+            return;
+        }
+        if let Err(message) = finish(&mut state).await {
+            state.error = Some(message);
+            if state.record.ready.is_none() {
+                state.failed = Some(FailedTake {
+                    id,
+                    notify_phone: true,
+                });
+            }
+        }
+    });
 }
 
 async fn finish(state: &mut Inner) -> Result<(), String> {
@@ -672,6 +728,14 @@ async fn stop_take(
 
 async fn stop_take_inner(session: Arc<Session>, headers: HeaderMap, id: TakeId) -> ApiResult {
     let mut state = authorized(&session, &headers).await?;
+    if let Some(failed) = state
+        .failed
+        .as_mut()
+        .filter(|failed| failed.id == id.take_id)
+    {
+        failed.notify_phone = false;
+        return Err(fail(StatusCode::CONFLICT, CAPTURE_FAILED));
+    }
     if state
         .record
         .ready
@@ -704,6 +768,13 @@ async fn probe(State(session): State<Arc<Session>>, headers: HeaderMap) -> ApiRe
 async fn heartbeat(State(session): State<Arc<Session>>, headers: HeaderMap) -> ApiResult {
     let mut state = authorized(&session, &headers).await?;
     state.last_seen = Some(Instant::now());
+    // End the phone's shutter once. Keep the desktop error visible until
+    // another take starts, without preventing the phone from reconnecting.
+    if let Some(failed) = state.failed.as_mut() {
+        if std::mem::take(&mut failed.notify_phone) {
+            return Err(fail(StatusCode::CONFLICT, CAPTURE_FAILED));
+        }
+    }
     let ready = state.record.ready.as_ref().map(|take| take.id);
     let source = (session.capture.audio_source)();
     Ok(Json(json!({"ok": true, "readyTakeId": ready, "audioSource": source})).into_response())
@@ -928,6 +999,79 @@ mod contract_tests {
         assert!(!bytes.contains(&invitation));
         assert_eq!(session.status().await.phase, "paired");
         headers
+    }
+
+    #[tokio::test]
+    async fn worker_failure_clears_the_take_and_notifies_the_phone_once() {
+        struct FailedWorker(Option<oneshot::Receiver<()>>);
+        impl Take for FailedWorker {
+            fn take_completion(&mut self) -> Option<oneshot::Receiver<()>> {
+                self.0.take()
+            }
+
+            fn audio_source(&self) -> AudioSource {
+                AudioSource::Microphone
+            }
+
+            fn finish(self: Box<Self>) -> Result<PathBuf, String> {
+                Err("Microphone disconnected".into())
+            }
+        }
+
+        let (notify, ended) = oneshot::channel();
+        let pending = std::sync::Mutex::new(Some(ended));
+        let capture = recorder(Arc::new(move |_, _| {
+            if let Some(ended) = pending.lock().unwrap().take() {
+                Ok(Box::new(FailedWorker(Some(ended))))
+            } else {
+                Ok(Box::new(Fixture(PathBuf::new())))
+            }
+        }));
+        let (session, _) = prepare(network(), 5555, capture, Store::default(), None, None)
+            .await
+            .unwrap();
+        let auth = approve(&session).await;
+        let id = Uuid::new_v4();
+        let take = |take_id| TakeId {
+            take_id,
+            phone_mic: false,
+        };
+        start_take_inner(session.clone(), auth.clone(), take(id))
+            .await
+            .unwrap();
+        assert_eq!(session.status().await.phase, "recording");
+        notify.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session.status().await.phase == "recording" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(session.status().await.phase, "paired");
+        assert!(session.inner.lock().await.record.ready.is_none());
+        assert_eq!(
+            heartbeat(State(session.clone()), auth.clone())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert!(heartbeat(State(session.clone()), auth.clone())
+            .await
+            .is_ok());
+        assert_eq!(
+            session.status().await.message.as_deref(),
+            Some("Microphone disconnected")
+        );
+        assert!(start_take_inner(session.clone(), auth.clone(), take(id))
+            .await
+            .is_err());
+        start_take_inner(session.clone(), auth.clone(), take(Uuid::new_v4()))
+            .await
+            .unwrap();
+        assert_eq!(session.status().await.message, None);
+        assert!(heartbeat(State(session.clone()), auth).await.is_ok());
     }
 
     #[tokio::test]
@@ -1382,7 +1526,10 @@ mod contract_tests {
             .unwrap();
         assert_eq!(&body[..], b"synthetic take");
         std::fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        #[cfg(windows)]
+        std::fs::write(&path, b"replacement").unwrap();
         assert_eq!(
             clip(State(session.clone()), headers.clone(), Path(id))
                 .await

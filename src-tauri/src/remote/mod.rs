@@ -1,5 +1,6 @@
-//! Local shutter for the Mac's selected portrait region. A confirmed personal
+//! Local shutter for the desktop's selected portrait region. A confirmed personal
 //! link or a separately approved QR pairing can hold the controller lease.
+#[cfg(target_os = "macos")]
 mod bonjour;
 mod server;
 mod trust;
@@ -15,6 +16,7 @@ use uuid::Uuid;
 
 struct Listener {
     session: Arc<Session>,
+    #[cfg(target_os = "macos")]
     advertisement: Option<bonjour::Advertisement>,
 }
 
@@ -22,12 +24,16 @@ impl Listener {
     fn new(session: Arc<Session>) -> Self {
         Self {
             session,
+            #[cfg(target_os = "macos")]
             advertisement: None,
         }
     }
 
     async fn status(&mut self) -> Status {
-        let mut status = self.session.status().await;
+        let status = self.session.status().await;
+        #[cfg(target_os = "macos")]
+        let mut status = status;
+        #[cfg(target_os = "macos")]
         if !status.linked
             && matches!(status.phase, "waiting" | "paired" | "recording")
             && self.advertisement.is_none()
@@ -158,6 +164,13 @@ fn previous_network(saved: &trust::Saved, networks: Vec<Network>) -> Result<Netw
         })
 }
 
+// Windows only starts the recorder over a confirmed device channel.
+#[cfg(windows)]
+async fn restore(_app: AppHandle) -> Result<Remote, String> {
+    Ok(Remote::Unpaired)
+}
+
+#[cfg(target_os = "macos")]
 async fn restore(app: AppHandle) -> Result<Remote, String> {
     let Some(saved) = keychain(trust::saved).await? else {
         return Ok(Remote::Unpaired);
@@ -199,16 +212,22 @@ pub async fn open_linked(
     link: String,
     interface: Option<&str>,
 ) -> Result<RemoteGrant, String> {
+    #[cfg(windows)]
+    crate::commands::protect_recorder(&app)?;
     let store = trust::Store::linked(&link)?;
     let mut remote = REMOTE.lock().await;
     if crate::commands::local_recording() {
         return Err("Finish the desktop recording first.".into());
     }
     let networks = server::networks()?;
+    #[cfg(windows)]
+    if !networks.iter().any(|n| Some(n.name.as_str()) == interface) {
+        return Err("The linked device’s network changed. Reconnect and try again.".into());
+    }
     let current = remote.session().ok();
     let network = linked_network(&networks, interface, current.as_ref().map(|s| &s.network))
         .cloned()
-        .ok_or("Connect the Mac to a local Wi-Fi or Ethernet network.")?;
+        .ok_or("Connect the desktop to a local Wi-Fi or Ethernet network.")?;
     remote.grant(network, capture(app), store).await
 }
 
@@ -225,11 +244,13 @@ pub async fn close_linked(link: Option<String>, forget: bool) {
     };
     let removed = tokio::task::spawn_blocking(move || store.delete(None)).await;
     if !matches!(removed, Ok(Ok(()))) {
-        log::warn!("Could not remove the unlinked device's recording record from Keychain.");
+        log::warn!("Could not remove the unlinked device's recording record from secure storage.");
     }
 }
 
 struct MacTake {
+    #[cfg(windows)]
+    ended: Option<tokio::sync::oneshot::Receiver<()>>,
     take_frame: TakeFrame,
     recorder: Arc<std::sync::Mutex<Recorder>>,
     audio_source: AudioSource,
@@ -238,6 +259,11 @@ struct MacTake {
 }
 
 impl Take for MacTake {
+    #[cfg(windows)]
+    fn take_completion(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.ended.take()
+    }
+
     fn audio_source(&self) -> AudioSource {
         self.audio_source
     }
@@ -247,7 +273,7 @@ impl Take for MacTake {
         drop(self.take_frame);
         self.recorder.lock().unwrap().stop()?;
         if self.partial.metadata().map_err(|e| e.to_string())?.len() == 0 {
-            return Err("The Mac did not produce any video frames".into());
+            return Err("The desktop did not produce any video frames".into());
         }
         std::fs::rename(&self.partial, &self.destination).map_err(|e| e.to_string())?;
         Ok(self.destination.clone())
@@ -255,13 +281,13 @@ impl Take for MacTake {
 }
 
 fn portrait(selected: Option<SelectedFrame>) -> Result<SelectedFrame, String> {
-    let frame = selected.ok_or("Choose a portrait capture frame on the Mac")?;
+    let frame = selected.ok_or("Choose a portrait capture frame on the desktop")?;
     // The outline rounds CSS points to integer display coordinates at mouse-up.
     if frame.width < 20
         || frame.height < 20
         || (16_i64 * i64::from(frame.width) - 9_i64 * i64::from(frame.height)).abs() > 16
     {
-        return Err("Choose a 9:16 frame on the Mac".into());
+        return Err("Choose a 9:16 frame on the desktop".into());
     }
     Ok(frame)
 }
@@ -326,7 +352,7 @@ fn start_recorder(app: AppHandle) -> Start {
         // Keep partial recordings out of the project's MP4 watcher until the writer has finished.
         let partial = directory.join(format!(".remote-{id}.partial"));
         if partial.exists() || destination.exists() {
-            return Err("This take ID already exists on the Mac".into());
+            return Err("This take ID already exists on the desktop".into());
         }
         let config = RecordingConfig {
             output_path: partial.clone(),
@@ -338,10 +364,22 @@ fn start_recorder(app: AppHandle) -> Start {
         };
         let audio_source = config.audio_source();
         let mut recorder = Recorder::new(config)?;
+        #[cfg(windows)]
+        let (notify, ended) = tokio::sync::oneshot::channel();
+        #[cfg(windows)]
+        recorder.start_monitored(
+            |_| {},
+            move || {
+                let _ = notify.send(());
+            },
+        )?;
+        #[cfg(target_os = "macos")]
         recorder.start()?;
         let recorder = Arc::new(std::sync::Mutex::new(recorder));
         take_frame.attach(&recorder);
         Ok(Box::new(MacTake {
+            #[cfg(windows)]
+            ended: Some(ended),
             take_frame,
             recorder,
             audio_source,

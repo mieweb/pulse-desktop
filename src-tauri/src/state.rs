@@ -3,11 +3,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 use crate::fs_watcher::WatcherControl;
 
-#[cfg(target_os = "macos")]
-use crate::capture::macos::ScreenCapturer;
-
-#[cfg(target_os = "windows")]
-use crate::capture::windows::ScreenCapturer;
+use crate::capture::ScreenCapturer;
 
 /// Pre-initialization status for capturer
 #[derive(Debug, Clone, PartialEq)]
@@ -18,7 +14,7 @@ pub enum PreInitStatus {
     ShuttingDown,
 }
 
-/// A region in display-local points measured from the upper-left corner.
+/// A region in display-local units (Mac points or Windows pixels) measured from the upper-left corner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectedFrame {
     pub display_id: u32,
@@ -37,7 +33,6 @@ impl SelectedFrame {
 #[derive(Default)]
 pub struct CaptureArea {
     pub selected: Option<SelectedFrame>,
-    #[cfg(target_os = "macos")]
     pub pan: crate::frame::Pan,
 }
 
