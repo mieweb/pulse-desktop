@@ -7,14 +7,17 @@ import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { defaultApp, version } from './release/config.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const pulse = resolve(process.argv[2] || join(root, '../pulse'));
-const app = resolve(process.argv[3] || join(root, 'target/release/bundle/macos/Pulse Desktop.app'));
+const app = resolve(process.argv[3] || defaultApp);
 const resources = (bundle) => join(bundle, 'Contents/Resources');
 const info = JSON.parse(
   execFileSync('plutil', ['-convert', 'json', '-o', '-', join(app, 'Contents/Info.plist')]),
 );
+assert.equal(info.PulseReleaseVersion, version);
+assert.equal(info.CFBundleShortVersionString, version.split('-')[0]);
 assert.equal(info.CFBundleIdentifier, 'com.horner.pulse-desktop');
 assert.ok(info.NSBonjourServices.includes('_pulse-edit._tcp'));
 assert.ok(info.NSBonjourServices.includes('_pulse-offer._tcp'));
