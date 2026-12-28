@@ -1088,6 +1088,29 @@ mod timeline_entry_tests {
     }
 
     #[test]
+    fn a_case_only_rename_keeps_one_edited_row() {
+        let project = ProjectDir::new();
+        let path = project.index();
+        let mut original = clip("take");
+        original.label = Some("Intro".into());
+        fs::write(project.0.join("take.mp4"), b"take").unwrap();
+        append_recording(&path, "Demo", original).unwrap();
+        fs::rename(project.0.join("take.mp4"), project.0.join("Take.mp4")).unwrap();
+        let mut scanned = clip("take");
+        scanned.id = "new-scan".into();
+        scanned.filename = "Take.mp4".into();
+        let known = HashMap::from([("take.mp4".into(), "take".into())]);
+        let files = HashMap::from([("Take.mp4".into(), "take".into())]);
+        commit_scan(&project.0, "Demo", &known, &files, vec![scanned]).unwrap();
+        let saved = project.read();
+        assert_eq!(saved.entries.len(), 1);
+        assert_eq!(saved.entries[0].filename, "Take.mp4");
+        assert_eq!(saved.entries[0].id, "take");
+        assert_eq!(saved.entries[0].label.as_deref(), Some("Intro"));
+        assert_eq!(saved.metadata.total_duration, 1250);
+    }
+
+    #[test]
     fn concurrent_appends_do_not_replace_one_another() {
         let project = ProjectDir::new();
         let barrier = std::sync::Barrier::new(4);
@@ -1787,9 +1810,27 @@ fn commit_scan(
                 }
                 return true;
             }
-            // An unavailable checksum or a file restored mid-scan isn't deletion.
-            if !matches!(folder.join(&entry.filename).try_exists(), Ok(false)) {
-                return true;
+            let old = folder.join(&entry.filename);
+            match old.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(info) if info.is_file() => {
+                    // On case-insensitive volumes the old spelling can still open
+                    // the renamed file. Ask the filesystem for the stored spelling
+                    // so distinct files on case-sensitive volumes stay separate.
+                    if let Ok(actual) = old.canonicalize() {
+                        if let Some(index) = additions.iter().position(|candidate| {
+                            actual.file_name() == Some(std::ffi::OsStr::new(&candidate.filename))
+                        }) {
+                            let renamed = additions.swap_remove(index);
+                            entry.filename = renamed.filename;
+                            entry.checksum = renamed.checksum;
+                            changes += 1;
+                        }
+                    }
+                    return true;
+                }
+                // An unavailable file or symlink is not evidence of deletion.
+                _ => return true,
             }
             changes += 1;
             if let Some(index) = additions.iter().position(|candidate| {
