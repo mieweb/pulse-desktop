@@ -9,7 +9,7 @@ use crate::state::{AppState, PreInitStatus, SelectedFrame};
 use crate::events;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use sha2::{Sha256, Digest};
 use std::io::Read;
 use log::{debug, info, warn, error};
@@ -919,7 +919,7 @@ pub struct TimelineEntry {
 
 #[cfg(test)]
 mod timeline_entry_tests {
-    use super::TimelineEntry;
+    use super::*;
     use serde_json::{json, Value};
 
     fn original_entry() -> Value {
@@ -934,6 +934,141 @@ mod timeline_entry_tests {
             "notes": null,
             "checksum": "existing checksum"
         })
+    }
+
+    fn clip(id: &str) -> TimelineEntry {
+        let mut entry: TimelineEntry = serde_json::from_value(original_entry()).unwrap();
+        entry.id = id.into();
+        entry.filename = format!("{id}.mp4");
+        entry.checksum = Some(id.into());
+        entry
+    }
+
+    struct ProjectDir(PathBuf);
+
+    impl ProjectDir {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("pulse-project-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn index(&self) -> PathBuf {
+            self.0.join("timeline.json")
+        }
+
+        fn read(&self) -> ProjectTimeline {
+            read_timeline(&self.index(), "Demo").unwrap()
+        }
+    }
+
+    impl Drop for ProjectDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn finishing_a_slow_scan_keeps_edits_and_recordings_saved_during_the_probe() {
+        let project = ProjectDir::new();
+        for id in ["a", "b"] {
+            append_recording(&project.index(), "Demo", clip(id)).unwrap();
+        }
+        let mut edited = project.read();
+        let known = edited
+            .entries
+            .iter()
+            .map(|e| (e.filename.clone(), e.id.clone()))
+            .collect();
+        let files = ["a", "b", "phone", "local"]
+            .into_iter()
+            .map(|id| (format!("{id}.mp4"), id.into()))
+            .collect();
+        for id in ["phone", "local"] {
+            fs::write(project.0.join(format!("{id}.mp4")), id).unwrap();
+        }
+
+        // While the phone's duration is being measured, the user edits the
+        // original rows and a newer recording finishes outside this scan.
+        edited.entries.reverse();
+        edited.entries[0].label = Some("Opening".into());
+        edited.entries[1].deleted = true;
+        edited.entries[1].deleted_at = Some("2026-12-28T10:00:00Z".into());
+        edited.metadata.tags = Some(vec!["release".into()]);
+        edit_timeline(&project.index(), "Demo", edited).unwrap();
+        let mut local = clip("local");
+        local.duration_ms = 321;
+        append_recording(&project.index(), "Demo", local).unwrap();
+        append_recording(&project.index(), "Demo", clip("later")).unwrap();
+        let finish = || {
+            commit_scan(
+                &project.0,
+                "Demo",
+                &known,
+                &files,
+                vec![clip("phone"), clip("local")],
+            )
+            .unwrap()
+        };
+        assert_eq!(finish(), 1);
+        assert_eq!(finish(), 0, "A second watcher must not duplicate imports");
+
+        let saved = project.read();
+        assert_eq!(
+            saved
+                .entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a", "local", "later", "phone"]
+        );
+        assert_eq!(saved.entries[0].label.as_deref(), Some("Opening"));
+        assert!(saved.entries[1].deleted);
+        assert_eq!(
+            saved.entries[1].deleted_at.as_deref(),
+            Some("2026-12-28T10:00:00Z")
+        );
+        assert_eq!(saved.metadata.tags.unwrap(), ["release"]);
+        assert_eq!(saved.metadata.total_videos, 4);
+        assert_eq!(saved.metadata.total_duration, 3 * 1250 + 321);
+    }
+
+    #[test]
+    fn a_recording_between_edit_load_and_save_survives_with_its_native_metadata() {
+        let project = ProjectDir::new();
+        let path = project.index();
+        append_recording(&path, "Demo", clip("a")).unwrap();
+        let mut edit = project.read();
+        edit.entries[0].label = Some("Edited".into());
+        let mut native = clip("a");
+        native.duration_ms = 456;
+        native.mic_enabled = true;
+        append_recording(&path, "Demo", native).unwrap();
+        append_recording(&path, "Demo", clip("new")).unwrap();
+        edit_timeline(&path, "Demo", edit).unwrap();
+        let saved = project.read();
+        assert_eq!(saved.entries.len(), 2);
+        assert_eq!(saved.entries[0].label.as_deref(), Some("Edited"));
+        assert!(saved.entries[0].mic_enabled);
+        assert_eq!(saved.entries[1].id, "new");
+        assert_eq!(saved.metadata.total_duration, 456 + 1250);
+    }
+
+    #[test]
+    fn concurrent_appends_do_not_replace_one_another() {
+        let project = ProjectDir::new();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for id in ["a", "b", "c", "d"] {
+                let barrier = &barrier;
+                let path = project.index();
+                scope.spawn(move || {
+                    barrier.wait();
+                    append_recording(&path, "Demo", clip(id)).unwrap();
+                });
+            }
+        });
+        assert_eq!(project.read().metadata.total_videos, 4);
     }
 
     #[test]
@@ -1366,18 +1501,103 @@ pub async fn save_project_timeline(project_name: String, timeline: ProjectTimeli
 
     let timeline_path = output_folder.join(&project_name).join("timeline.json");
 
-    // Update lastModified timestamp
-    let mut updated_timeline = timeline;
-    updated_timeline.last_modified = chrono::Utc::now().to_rfc3339();
-    updated_timeline.update_totals();
+    edit_timeline(&timeline_path, &project_name, timeline)
+}
 
-    let json = serde_json::to_string_pretty(&updated_timeline)
-        .map_err(|e| format!("Failed to serialize timeline: {}", e))?;
+fn read_timeline(path: &std::path::Path, name: &str) -> Result<ProjectTimeline, String> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse timeline: {e}"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let now = chrono::Utc::now().to_rfc3339();
+            Ok(ProjectTimeline {
+                project_name: name.to_owned(),
+                created_at: now.clone(),
+                last_modified: now,
+                entries: Vec::new(),
+                metadata: TimelineMetadata {
+                    total_videos: 0,
+                    total_duration: 0,
+                    default_aspect_ratio: None,
+                    tags: None,
+                },
+            })
+        }
+        Err(e) => Err(format!("Failed to read timeline: {e}")),
+    }
+}
 
-    fs::write(&timeline_path, json)
-        .map_err(|e| format!("Failed to write timeline: {}", e))?;
+// Only the final read, merge and publish share a lock. Movie probes and hashes
+// can run concurrently with clip edits, local recording and other scans.
+fn update_timeline(
+    path: &std::path::Path,
+    name: &str,
+    apply: impl FnOnce(&mut ProjectTimeline) -> Result<u32, String>,
+) -> Result<u32, String> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _write = WRITES.lock().map_err(|_| "Could not lock the timeline.")?;
+    let mut latest = read_timeline(path, name)?;
+    let changes = apply(&mut latest)?;
+    if changes != 0 {
+        latest.last_modified = chrono::Utc::now().to_rfc3339();
+        latest.update_totals();
+        let json = serde_json::to_vec_pretty(&latest)
+            .map_err(|e| format!("Failed to serialize timeline: {e}"))?;
+        // Readers (including the clip sharing bridge) must see a complete file.
+        let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&temp, json)
+            .and_then(|_| fs::rename(&temp, path))
+            .map_err(|e| {
+                let _ = fs::remove_file(temp);
+                format!("Failed to save timeline: {e}")
+            })?;
+    }
+    Ok(changes)
+}
 
-    Ok(())
+fn edit_timeline(
+    path: &std::path::Path,
+    name: &str,
+    mut edited: ProjectTimeline,
+) -> Result<(), String> {
+    update_timeline(path, name, |latest| {
+        if latest.last_modified != edited.last_modified
+            || latest.entries.len() != edited.entries.len()
+        {
+            // A recording can land between ClipsList's membership check and save.
+            // Carry its native fields and position forward. Reject conflicting
+            // edits or removals instead of silently restoring a stale snapshot.
+            let changed = "The project changed. Refresh it before editing clips.";
+            if latest.entries.len() <= edited.entries.len() {
+                return Err(changed.into());
+            }
+            let mut by_id: HashMap<_, _> = latest.entries.iter().map(|e| (&e.id, e)).collect();
+            for edit in &mut edited.entries {
+                let current = by_id.remove(&edit.id).ok_or(changed)?;
+                if current.filename != edit.filename {
+                    return Err(changed.into());
+                }
+                *edit = TimelineEntry {
+                    label: edit.label.take(),
+                    deleted: edit.deleted,
+                    deleted_at: edit.deleted_at.take(),
+                    ..current.clone()
+                };
+            }
+            edited.entries.extend(
+                latest
+                    .entries
+                    .iter()
+                    .filter(|e| by_id.contains_key(&e.id))
+                    .cloned(),
+            );
+            edited.metadata = latest.metadata.clone();
+        }
+        *latest = edited;
+        Ok(1)
+    })
+    .map(|_| ())
 }
 
 /// Reconcile timeline with actual files in project folder
@@ -1400,27 +1620,12 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
         return Err("Project folder does not exist".to_string());
     }
 
-    // Read existing timeline or create new one
-    let mut timeline = if timeline_path.exists() {
-        let content = fs::read_to_string(&timeline_path)
-            .map_err(|e| format!("Failed to read timeline: {}", e))?;
-        serde_json::from_str::<ProjectTimeline>(&content)
-            .map_err(|e| format!("Failed to parse timeline: {}", e))?
-    } else {
-        let now = chrono::Utc::now().to_rfc3339();
-        ProjectTimeline {
-            project_name: project_name.clone(),
-            created_at: now.clone(),
-            last_modified: now,
-            entries: Vec::new(),
-            metadata: TimelineMetadata {
-                total_videos: 0,
-                total_duration: 0,
-                default_aspect_ratio: None,
-                tags: None,
-            },
-        }
-    };
+    // This snapshot only decides what to probe. Never publish it after an await.
+    let known: HashMap<_, _> = read_timeline(&timeline_path, &project_name)?
+        .entries
+        .into_iter()
+        .map(|entry| (entry.filename, entry.id))
+        .collect();
 
     // Get all video files in the project folder with their checksums
     let entries = fs::read_dir(&project_folder).map_err(|e| format!("Failed to read project folder: {}", e))?;
@@ -1448,66 +1653,9 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
         }
     }
 
-    let mut changes_count = 0u32;
-
-    // Step 1: Remove deleted files from timeline
-    let original_count = timeline.entries.len();
-    timeline.entries.retain(|entry| {
-        let exists = actual_files.contains_key(&entry.filename);
-        if !exists {
-            info!("🗑️  Removed deleted file from timeline: {}", entry.filename);
-        }
-        exists
-    });
-    let deleted_count = original_count - timeline.entries.len();
-    changes_count += deleted_count as u32;
-
-    // Step 2: Build checksum maps for rename detection
-    let mut timeline_checksums: HashMap<String, usize> = HashMap::new(); // checksum -> index in entries
-    for (idx, entry) in timeline.entries.iter().enumerate() {
-        if let Some(checksum) = &entry.checksum {
-            timeline_checksums.insert(checksum.clone(), idx);
-        }
-    }
-
-    let mut actual_checksums: HashMap<String, String> = HashMap::new(); // checksum -> filename
+    let mut additions = Vec::new();
     for (filename, checksum) in &actual_files {
-        actual_checksums.insert(checksum.clone(), filename.clone());
-    }
-
-    // Step 3: Detect renames by matching checksums
-    for entry in timeline.entries.iter_mut() {
-        if let Some(old_checksum) = &entry.checksum {
-            // If the current filename doesn't exist but checksum matches another file
-            if !actual_files.contains_key(&entry.filename) {
-                if let Some(new_filename) = actual_checksums.get(old_checksum) {
-                    info!("📝 Detected rename: {} -> {}", entry.filename, new_filename);
-                    entry.filename = new_filename.clone();
-                    entry.notes = Some(format!("File renamed during reconciliation"));
-                    changes_count += 1;
-                }
-            }
-        }
-    }
-
-    // Step 4: Update checksums for existing entries
-    for entry in timeline.entries.iter_mut() {
-        if let Some(checksum) = actual_files.get(&entry.filename) {
-            if entry.checksum.is_none() || entry.checksum.as_ref() != Some(checksum) {
-                entry.checksum = Some(checksum.clone());
-            }
-        }
-    }
-
-    // Step 5: Add new files that aren't in timeline
-    let previous_len = timeline.entries.len();
-    let existing_filenames: std::collections::HashSet<String> = timeline.entries
-        .iter()
-        .map(|entry| entry.filename.clone())
-        .collect();
-
-    for (filename, checksum) in &actual_files {
-        if !existing_filenames.contains(filename) {
+        if !known.contains_key(filename) {
             let file_path = project_folder.join(filename);
             
             // Try to get file metadata
@@ -1571,32 +1719,57 @@ pub async fn reconcile_project_timeline(project_name: String, state: State<'_, A
                 checksum: Some(checksum.clone()),
             };
 
-            info!("➕ Added new file to timeline: {}", filename);
-            timeline.entries.push(entry);
-            changes_count += 1;
+            additions.push(entry);
         }
     }
 
-    // Preserve manual ordering when a new phone take lands in a project.
-    timeline.entries[previous_len..].sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+    commit_scan(&project_folder, &project_name, &known, &actual_files, additions)
+}
 
-    // Update timeline metadata
-    timeline.last_modified = chrono::Utc::now().to_rfc3339();
-    timeline.update_totals();
-
-    // Only save timeline if changes were detected (avoid infinite filesystem watcher loop)
-    if changes_count > 0 {
-        let timeline_json = serde_json::to_string_pretty(&timeline)
-            .map_err(|e| format!("Failed to serialize timeline: {}", e))?;
-
-        fs::write(&timeline_path, timeline_json)
-            .map_err(|e| format!("Failed to write timeline.json: {}", e))?;
-        
-        info!("✅ Reconciliation complete: {} changes detected and saved", changes_count);
-    } else {
-        debug!("✅ Reconciliation complete: 0 changes detected (no file write needed)");
-    }
-    Ok(changes_count)
+fn commit_scan(
+    folder: &std::path::Path,
+    name: &str,
+    known: &HashMap<String, String>,
+    files: &HashMap<String, String>,
+    mut additions: Vec<TimelineEntry>,
+) -> Result<u32, String> {
+    update_timeline(&folder.join("timeline.json"), name, |latest| {
+        let mut changes = 0;
+        let present: HashSet<_> = latest.entries.iter().map(|e| &e.filename).collect();
+        additions.retain(|entry| {
+            !present.contains(&entry.filename) && folder.join(&entry.filename).is_file()
+        });
+        latest.entries.retain_mut(|entry| {
+            // A newer scan or a completed local take can own a file outside
+            // this scan, including one we were still measuring.
+            if known.get(&entry.filename) != Some(&entry.id) {
+                return true;
+            }
+            if let Some(sum) = files.get(&entry.filename) {
+                if entry.checksum.as_ref() != Some(sum) {
+                    entry.checksum = Some(sum.clone());
+                    changes += 1;
+                }
+                return true;
+            }
+            // An unavailable checksum or a file restored mid-scan isn't deletion.
+            if !matches!(folder.join(&entry.filename).try_exists(), Ok(false)) {
+                return true;
+            }
+            changes += 1;
+            if let Some(index) = additions.iter().position(|candidate| {
+                entry.checksum.is_some() && candidate.checksum == entry.checksum
+            }) {
+                entry.filename = additions.swap_remove(index).filename;
+                return true;
+            }
+            false
+        });
+        additions.sort_by(|a, b| a.recorded_at.cmp(&b.recorded_at));
+        changes += additions.len() as u32;
+        latest.entries.extend(additions);
+        Ok(changes)
+    })
 }
 
 // Helper function to detect video properties from filename
@@ -1695,28 +1868,6 @@ pub async fn add_timeline_entry(
     let project_name = current_project.ok_or("No current project set")?;
     let timeline_path = output_folder.join(&project_name).join("timeline.json");
 
-    // Read existing timeline or create new one
-    let mut timeline = if timeline_path.exists() {
-        let content = fs::read_to_string(&timeline_path)
-            .map_err(|e| format!("Failed to read timeline: {}", e))?;
-        serde_json::from_str::<ProjectTimeline>(&content)
-            .map_err(|e| format!("Failed to parse timeline: {}", e))?
-    } else {
-        let now = chrono::Utc::now().to_rfc3339();
-        ProjectTimeline {
-            project_name: project_name.clone(),
-            created_at: now.clone(),
-            last_modified: now,
-            entries: Vec::new(),
-            metadata: TimelineMetadata {
-                total_videos: 0,
-                total_duration: 0,
-                default_aspect_ratio: None,
-                tags: None,
-            },
-        }
-    };
-
     // The timeline badge describes the microphone specifically, even with system audio enabled.
     let mic_enabled = {
         let enabled = *state.mic_enabled.lock().map_err(|e| format!("Failed to lock mic enabled: {}", e))?;
@@ -1747,20 +1898,35 @@ pub async fn add_timeline_entry(
         checksum,
     };
 
-    // Add entry and update metadata
-    timeline.entries.push(entry);
-    timeline.last_modified = now;
-    timeline.update_totals();
+    append_recording(&timeline_path, &project_name, entry)
+}
 
-
-    // Save updated timeline
-    let timeline_json = serde_json::to_string_pretty(&timeline)
-        .map_err(|e| format!("Failed to serialize timeline: {}", e))?;
-
-    fs::write(&timeline_path, timeline_json)
-        .map_err(|e| format!("Failed to write timeline.json: {}", e))?;
-
-    Ok(())
+fn append_recording(
+    path: &std::path::Path,
+    name: &str,
+    entry: TimelineEntry,
+) -> Result<(), String> {
+    update_timeline(path, name, |latest| {
+        if let Some(current) = latest
+            .entries
+            .iter_mut()
+            .find(|e| e.filename == entry.filename)
+        {
+            // A watcher may have imported this file while the recorder hashed it.
+            // Keep the row's identity, labels, deletion state and manual order.
+            current.duration_ms = entry.duration_ms;
+            current.aspect_ratio = entry.aspect_ratio;
+            current.resolution = entry.resolution;
+            current.mic_enabled = entry.mic_enabled;
+            if entry.checksum.is_some() {
+                current.checksum = entry.checksum;
+            }
+        } else {
+            latest.entries.push(entry);
+        }
+        Ok(1)
+    })
+    .map(|_| ())
 }
 
 /// Get the current pre-initialization status
